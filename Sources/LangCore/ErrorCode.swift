@@ -65,9 +65,9 @@ extension ErrorCode {
         case .payloadTooLarge:
             return "split the text into smaller requests, or start the server with a larger `serve --max-body-kib`"
         case .notFound:
-            return "use GET /health, POST /translate, POST /detect, GET /languages, POST /v1/audio/speech or GET /voices"
+            return "use GET /health, POST /translate, POST /detect, GET /languages, POST /v1/audio/speech, POST /v1/audio/transcriptions or GET /voices"
         case .methodNotAllowed:
-            return "use the method listed for this path: GET /health, POST /translate, POST /detect, GET /languages, POST /v1/audio/speech, GET /voices"
+            return "use the method listed for this path: GET /health, POST /translate, POST /detect, GET /languages, POST /v1/audio/speech, POST /v1/audio/transcriptions, GET /voices"
         case .unsupportedVoice:
             return "list voices with `maclang voices --language <code>` (HTTP: GET /voices?language=<code>) and pass an id or name, or omit voice for the best voice of the text's language"
         case .noAudio:

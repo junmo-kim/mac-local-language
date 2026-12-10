@@ -8,6 +8,8 @@ port=19091
 base="http://127.0.0.1:$port"
 work=$(mktemp -d)
 export MACLANG_HOME="$work/home"
+mkdir -p "$work/tmp"
+export TMPDIR="$work/tmp"   # transcription uploads must not leave files here
 pids=()
 
 cleanup() {
@@ -134,7 +136,7 @@ expect_eq "I-SRV-7 bad json" "$(status_of "$r")" 400
 r=$(req "$base/nope")
 expect_eq "I-SRV-7 404 status" "$(status_of "$r")" 404
 expect_eq "I-SRV-7 404 code" "$(json_get 'd["code"]' <<<"$(body_of "$r")")" not_found
-expect_eq "I-SRV-7 404 fix" "$(json_get '[d["fix"], d["field"], d["received"]]' <<<"$(body_of "$r")")" "['use GET /health, POST /translate, POST /detect, GET /languages, POST /v1/audio/speech or GET /voices', 'path', '/nope']"
+expect_eq "I-SRV-7 404 fix" "$(json_get '[d["fix"], d["field"], d["received"]]' <<<"$(body_of "$r")")" "['use GET /health, POST /translate, POST /detect, GET /languages, POST /v1/audio/speech, POST /v1/audio/transcriptions or GET /voices', 'path', '/nope']"
 r=$(req "$base/translate")
 expect_eq "I-SRV-7 405 status" "$(status_of "$r")" 405
 expect_eq "I-SRV-7 405 code" "$(json_get 'd["code"]' <<<"$(body_of "$r")")" method_not_allowed
@@ -275,6 +277,110 @@ expect_eq "I-SRV-18 ko ids" "$(json_get '[v["id"] for v in d]' <<<"$(body_of "$r
 r=$(req "$base/voices?language=ja")
 expect_eq "I-SRV-18 ja empty" "$(body_of "$r")" "[]"
 
+# --- transcription (mock engine) ---
+make_wav() { python3 -I -c 'import sys,wave,struct; w=wave.open(sys.argv[1],"wb"); w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(b"".join(struct.pack("<h", (i%100)*50) for i in range(int(sys.argv[2])))); w.close()' "$1" "$2"; }
+make_wav "$work/t.wav" 16000
+make_wav "$work/empty.wav" 0
+make_wav "$work/big.wav" 800000   # 1.6 MB: over the 1 MiB text cap, under the 25 MiB audio cap
+printf 'this is not audio' >"$work/corrupt.bin"
+stt="$base/v1/audio/transcriptions"
+sttreq() { curl -s --max-time 20 -H 'Expect:' -w '\n%{http_code}' "$@"; }
+
+# I-SRV-19: OpenAI-style multipart (file name, content type and extra fields do not matter)
+r=$(sttreq -D "$work/hdr" -F file=@"$work/t.wav" -F model=whisper-1 -F language=ko "$stt")
+expect_eq "I-SRV-19 status" "$(status_of "$r")" 200
+expect_eq "I-SRV-19 body" "$(body_of "$r")" '{"text":"[mock ko-KR] 16000 frames"}'
+expect_eq "I-SRV-19 content-type" "$(header_of "$work/hdr" Content-Type)" "application/json; charset=utf-8"
+r=$(sttreq -F "file=@$work/t.wav;filename=blob;type=application/octet-stream" -F prompt=hi -F temperature=0 -F 'timestamp_granularities[]=word' -F response_format=json -F language=en "$stt")
+expect_eq "I-SRV-19 other fields" "$(body_of "$r")" '{"text":"[mock en-US] 16000 frames"}'
+r=$(sttreq -F language=ko -F file=@"$work/t.wav" -F response_format=text "$stt")
+expect_eq "I-SRV-19 text format" "$(body_of "$r")" '[mock ko-KR] 16000 frames'
+expect_eq "I-SRV-19 big upload over the text cap" "$(status_of "$(sttreq -F file=@"$work/big.wav" -F language=ko "$stt")")" 200
+
+# I-SRV-20: raw audio body (maclang extension), options in the query
+r=$(sttreq -D "$work/hdr" -H 'Content-Type: audio/wav' --data-binary @"$work/t.wav" "$stt?language=ko&response_format=text")
+expect_eq "I-SRV-20 status" "$(status_of "$r")" 200
+expect_eq "I-SRV-20 content-type" "$(header_of "$work/hdr" Content-Type)" "text/plain; charset=utf-8"
+expect_eq "I-SRV-20 length" "$(header_of "$work/hdr" Content-Length)" "$(printf '%s' '[mock ko-KR] 16000 frames' | wc -c | tr -d ' ')"
+curl -s --max-time 10 -H 'Content-Type: audio/wav' --data-binary @"$work/t.wav" "$stt?language=ko&response_format=text" | od -An -c | grep -q '\\n' && fail "I-SRV-20 text body has a newline"
+r=$(sttreq -H 'Content-Type: application/octet-stream' --data-binary @"$work/t.wav" "$stt?language=ko")
+expect_eq "I-SRV-20 octet-stream json" "$(body_of "$r")" '{"text":"[mock ko-KR] 16000 frames"}'
+r=$(sttreq -H 'Content-Type: audio/wav' --data-binary @"$work/t.wav" "$stt?language=%6Bo")
+expect_eq "I-SRV-20 percent-encoded query" "$(body_of "$r")" '{"text":"[mock ko-KR] 16000 frames"}'
+
+# I-SRV-21: errors are JSON with the standard shape
+r=$(sttreq -H 'Content-Type: application/json' -d '{"file":"x"}' "$stt")
+expect_eq "I-SRV-21 json status" "$(status_of "$r")" 400
+expect_eq "I-SRV-21 json body" "$(json_get '[d["code"], d["field"], d["fix"]]' <<<"$(body_of "$r")")" \
+  "['invalid_request', 'Content-Type', 'send multipart/form-data with a \"file\" part (curl -F file=@speech.wav -F model=whisper-1 …) or the raw audio bytes with Content-Type: audio/wav']"
+r=$(sttreq -F file=@"$work/t.wav" -F language=ja "$stt")
+expect_eq "I-SRV-21 not_installed status" "$(status_of "$r")" 400
+expect_eq "I-SRV-21 not_installed body" "$(json_get '[d["code"], d["field"], d["received"], "en-US, ko-KR" in d["fix"], "--list-languages" in d["fix"]]' <<<"$(body_of "$r")")" "['not_installed', 'language', 'ja', True, True]"
+r=$(sttreq -F file=@"$work/t.wav" -F language=xx "$stt")
+expect_eq "I-SRV-21 unsupported" "$(json_get '[d["code"], d["received"]]' <<<"$(body_of "$r")")" "['unsupported_language', 'xx']"
+r=$(sttreq -F file=@"$work/t.wav" -F language=ko -F response_format=verbose_json "$stt")
+expect_eq "I-SRV-21 verbose_json" "$(json_get '[d["code"], d["field"], d["received"]]' <<<"$(body_of "$r")")" "['invalid_request', 'response_format', 'verbose_json']"
+for fmt in srt vtt; do
+  r=$(sttreq -F file=@"$work/t.wav" -F language=ko -F response_format=$fmt "$stt")
+  expect_eq "I-SRV-21 $fmt" "$(status_of "$r")" 400
+done
+r=$(sttreq -F file=@"$work/t.wav" -F language=korean "$stt")
+expect_eq "I-SRV-21 malformed language" "$(status_of "$r")" 400
+expect_eq "I-SRV-21 malformed language body" "$(json_get '[d["code"], d["field"], d["received"], "transcribe --list-languages" in d["fix"]]' <<<"$(body_of "$r")")" "['invalid_request', 'language', 'korean', True]"
+r=$(sttreq -F file=@"$work/corrupt.bin" -F language=ko "$stt")
+expect_eq "I-SRV-21 corrupt status" "$(status_of "$r")" 400
+expect_eq "I-SRV-21 corrupt body" "$(json_get '[d["code"], d["field"], d["fix"]]' <<<"$(body_of "$r")")" "['invalid_request', 'file', 'send a WAV, AIFF, CAF, M4A/AAC, MP3 or FLAC file']"
+r=$(sttreq -H 'Content-Type: audio/wav' --data-binary @"$work/corrupt.bin" "$stt?language=ko")
+expect_eq "I-SRV-21 corrupt raw" "$(json_get 'd["field"]' <<<"$(body_of "$r")")" file
+r=$(sttreq -H 'Content-Type: audio/wav' --data-binary '' "$stt?language=ko")
+expect_eq "I-SRV-21 empty raw body" "$(json_get '[d["code"], d["field"]]' <<<"$(body_of "$r")")" "['invalid_request', 'file']"
+r=$(sttreq -F file=@"$work/empty.wav" -F language=ko "$stt")
+expect_eq "I-SRV-21 empty wav status" "$(status_of "$r")" 422
+expect_eq "I-SRV-21 empty wav code" "$(json_get 'd["code"]' <<<"$(body_of "$r")")" no_audio
+r=$(sttreq -F model=whisper-1 -F language=ko "$stt")
+expect_eq "I-SRV-21 missing file" "$(json_get '[d["code"], d["field"]]' <<<"$(body_of "$r")")" "['invalid_request', 'file']"
+r=$(sttreq -H 'Content-Type: multipart/form-data; boundary=ab' --data-binary $'--ab\r\nContent-Disposition: form-data; name="file"\r\n\r\nxx' "$stt")
+expect_eq "I-SRV-21 no closing boundary" "$(json_get '[d["code"], d["field"]]' <<<"$(body_of "$r")")" "['invalid_request', 'body']"
+r=$(sttreq -H 'Content-Type: multipart/form-data' --data-binary 'x' "$stt")
+expect_eq "I-SRV-21 no boundary" "$(json_get '[d["code"], d["field"]]' <<<"$(body_of "$r")")" "['invalid_request', 'Content-Type']"
+r=$(sttreq "$stt")
+expect_eq "I-SRV-21 405 status" "$(status_of "$r")" 405
+expect_eq "I-SRV-21 405 body" "$(json_get '[d["code"], d["fix"], d["received"]]' <<<"$(body_of "$r")")" "['method_not_allowed', 'use POST /v1/audio/transcriptions', 'GET']"
+
+# I-SRV-22: audio uploads have their own size cap (25 MiB); other paths keep the 1 MiB text cap
+head -c $((26 * 1024 * 1024)) /dev/zero >"$work/26m.bin"
+r=$(sttreq -H 'Content-Type: audio/wav' --data-binary @"$work/26m.bin" "$stt?language=ko")
+expect_eq "I-SRV-22 413 status" "$(status_of "$r")" 413
+expect_eq "I-SRV-22 413 body" "$(json_get '[d["code"], d["field"], "--max-audio-mib" in d["fix"], "25 MiB" in d["error"]]' <<<"$(body_of "$r")")" "['payload_too_large', 'Content-Length', True, True]"
+expect_eq "I-SRV-22 413 fix does not suggest compressing" "$(json_get '["m4a" in d["fix"], "compress" in d["fix"], "split" in d["fix"]]' <<<"$(body_of "$r")")" "[False, False, True]"
+r=$(sttreq -F file=@"$work/26m.bin" -F language=ko "$stt")
+expect_eq "I-SRV-22 413 multipart" "$(status_of "$r")" 413
+r=$(req -H 'Content-Type: application/json' --data-binary "@$big" "$base/translate")
+expect_eq "I-SRV-22 translate still capped" "$(status_of "$r")" 413
+json_get '"1024 KiB" in d["fix"] and "--max-body-kib" in d["fix"]' <<<"$(body_of "$r")" | grep -q True || fail "I-SRV-22 translate 413 fix: $(body_of "$r")"
+r=$(sttreq -H 'Content-Type: application/json' --data-binary "@$big" "$base/v1/audio/speech")
+expect_eq "I-SRV-22 speech still capped" "$(status_of "$r")" 413
+# the large cap is for POST only: other methods on the audio path get the normal text cap (413, not a 405 after reading 2 MiB)
+head -c $((2 * 1024 * 1024)) /dev/zero >"$work/2m.bin"
+for m in PUT GET DELETE; do
+  r=$(sttreq -X "$m" -H 'Content-Type: audio/wav' --data-binary @"$work/2m.bin" "$stt")
+  expect_eq "I-SRV-22 $m with 2 MiB status" "$(status_of "$r")" 413
+  json_get '"1024 KiB" in d["fix"] and "--max-body-kib" in d["fix"]' <<<"$(body_of "$r")" | grep -q True || fail "I-SRV-22 $m 413 fix: $(body_of "$r")"
+done
+r=$(sttreq -X PUT -H 'Content-Type: audio/wav' --data-binary 'small' "$stt")
+expect_eq "I-SRV-22 PUT small still 405" "$(status_of "$r")" 405
+expect_eq "I-SRV-22 server alive" "$(json_get 'd["status"]' <<<"$(curl -s "$base/health")")" ok
+
+# Privacy: the transcription path logs the request line only, and leaves no upload behind
+curl -s -o /dev/null -F "file=@$work/t.wav;filename=sekrit-name-xyz.wav" -F language=ko "$stt"
+if grep -q 'sekrit-name-xyz' "$work/server.log"; then fail "log leaked the upload name"; fi
+if grep -q 'mock ko-KR' "$work/server.log"; then fail "log leaked the transcript"; fi
+grep -q 'POST /v1/audio/transcriptions -> 200' "$work/server.log" || fail "transcription request log line missing"
+grep -q 'POST /v1/audio/transcriptions -> 422 no_audio' "$work/server.log" || fail "transcription error log line missing"
+grep -q -- '-> 413 payload_too_large' "$work/server.log" || fail "413 log line missing"
+if grep -q 'language=' "$work/server.log"; then fail "log leaked the query string"; fi
+[[ -z "$(ls -A "$work/tmp")" ]] || fail "I-SRV-22 uploads left in the temp dir: $(ls -A "$work/tmp")"
+
 # Privacy: the speech path logs the request line only
 curl -s -H 'Content-Type: application/json' -d '{"input":"sekrit-speech-xyz","voice":"Mockb"}' "$base/v1/audio/speech" -o /dev/null
 if grep -q 'sekrit-speech-xyz' "$work/server.log"; then fail "log leaked speech input"; fi
@@ -372,6 +478,67 @@ expect_eq "I-SRV-17 translate status" "$(cat "$work/q-translate.status")" 200
 kill -TERM "$q_pid"; wait "$q_pid" 2>/dev/null || true
 unset MACLANG_MOCK_DELAY_MS
 
+# I-SRV-23: a stuck transcription is bounded by --transcribe-timeout (not --engine-timeout) and still leaves no upload behind
+# (the upload is unlinked once decoded, so nothing is left even at the instant the 504 is sent).
+# `serve` also sweeps maclang-* directories older than 10 minutes from the temp dir at start.
+mkdir "$work/tmp/maclang-stale-upload" "$work/tmp/maclang-fresh-upload" "$work/tmp/other-old-dir"
+echo x >"$work/tmp/maclang-stale-upload/audio"
+touch -t 202001010000 "$work/tmp/maclang-stale-upload" "$work/tmp/other-old-dir"
+export MACLANG_MOCK_DELAY_MS=3000
+server_args="--transcribe-timeout 1"
+start_server "$work/stt-timeout.log"
+stt_to_pid=$started_pid
+server_args=""
+[[ ! -e "$work/tmp/maclang-stale-upload" ]] || fail "I-SRV-23 stale upload dir survived the start-up sweep"
+[[ -d "$work/tmp/maclang-fresh-upload" ]] || fail "I-SRV-23 sweep removed a fresh dir"
+[[ -d "$work/tmp/other-old-dir" ]] || fail "I-SRV-23 sweep removed a foreign dir"
+rmdir "$work/tmp/maclang-fresh-upload" "$work/tmp/other-old-dir"
+start=$(now_ms)
+r=$(sttreq -F file=@"$work/t.wav" -F language=ko "$stt")
+elapsed=$(( $(now_ms) - start ))
+expect_eq "I-SRV-23 status" "$(status_of "$r")" 504
+expect_eq "I-SRV-23 code" "$(json_get 'd["code"]' <<<"$(body_of "$r")")" timeout
+expect_eq "I-SRV-23 fix names the transcription limit" "$(json_get '["--transcribe-timeout" in d["fix"], "--engine-timeout" in d["fix"]]' <<<"$(body_of "$r")")" "[True, False]"
+(( elapsed < 2500 )) || fail "I-SRV-23 took ${elapsed}ms"
+[[ -z "$(ls -A "$work/tmp")" ]] || fail "I-SRV-23 upload left behind after the timeout: $(ls -A "$work/tmp")"
+kill -TERM "$stt_to_pid"; wait "$stt_to_pid" 2>/dev/null || true
+unset MACLANG_MOCK_DELAY_MS
+# the transcription default (600 s) is independent of --engine-timeout: a 1 s engine timeout does not cut a 1.5 s transcription
+export MACLANG_MOCK_DELAY_MS=1500
+server_args="--engine-timeout 1"
+start_server "$work/stt-independent.log"
+sti_pid=$started_pid
+server_args=""
+r=$(sttreq -F file=@"$work/t.wav" -F language=ko "$stt")
+expect_eq "I-SRV-23 independent of --engine-timeout" "$(status_of "$r")" 200
+kill -TERM "$sti_pid"; wait "$sti_pid" 2>/dev/null || true
+unset MACLANG_MOCK_DELAY_MS
+
+# I-SRV-24: transcription has its own queue (1500 ms each, run together with translation and speech < 2800 ms)
+export MACLANG_MOCK_DELAY_MS=1500
+start_server "$work/stt-queues.log"
+sq_pid=$started_pid
+start=$(now_ms)
+curl -s --max-time 10 -o /dev/null -w '%{http_code}' -F file=@"$work/t.wav" -F language=ko "$stt" >"$work/sq-stt.status" &
+j1=$!
+curl -s --max-time 10 -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"q":"x","source":"en","target":"ko"}' "$base/translate" >"$work/sq-tr.status" &
+j2=$!
+curl -s --max-time 10 -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"input":"안녕하세요"}' "$base/v1/audio/speech" >"$work/sq-sp.status" &
+j3=$!
+wait "$j1" "$j2" "$j3"
+elapsed=$(( $(now_ms) - start ))
+expect_eq "I-SRV-24 statuses" "$(cat "$work/sq-stt.status") $(cat "$work/sq-tr.status") $(cat "$work/sq-sp.status")" "200 200 200"
+(( elapsed < 2800 )) || fail "I-SRV-24 queues are not separate (${elapsed}ms)"
+(( elapsed >= 1400 )) || fail "I-SRV-24 mock delay not applied (${elapsed}ms)"
+# two transcriptions share one queue: they run one after the other
+start=$(now_ms)
+for i in 1 2; do curl -s --max-time 10 -o /dev/null -F file=@"$work/t.wav" -F language=ko "$stt" & done
+wait $(jobs -p | grep -v "^$sq_pid$")
+elapsed=$(( $(now_ms) - start ))
+(( elapsed >= 2900 )) || fail "I-SRV-24 two transcriptions were not serialized (${elapsed}ms)"
+kill -TERM "$sq_pid"; wait "$sq_pid" 2>/dev/null || true
+unset MACLANG_MOCK_DELAY_MS
+
 # I-SRV-10: another program holds the port -> exit 1
 holder_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 python3 -I "$holder_dir/port-holder.py" $port "$work/holder.err" &
@@ -396,6 +563,12 @@ fi
 # Invalid flags fail fast
 set +e; MACLANG_ENGINE=mock "$bin" serve --port abc 2>/dev/null; rc=$?; set -e
 expect_eq "bad --port exit" "$rc" 64
+set +e; MACLANG_ENGINE=mock "$bin" serve --port $port --max-audio-mib 0 2>/dev/null; rc=$?; set -e
+expect_eq "bad --max-audio-mib exit" "$rc" 64
+for bad in 0 -1 abc 86401; do
+  set +e; MACLANG_ENGINE=mock "$bin" serve --port $port --transcribe-timeout "$bad" 2>/dev/null; rc=$?; set -e
+  expect_eq "bad --transcribe-timeout $bad exit" "$rc" 64
+done
 
 listening && fail "port still bound at the end"
 echo "ok: serve contract"

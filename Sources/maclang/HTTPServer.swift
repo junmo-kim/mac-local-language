@@ -44,7 +44,11 @@ struct ServerSettings: Sendable {
     let host: String
     let port: Int
     let maxBodyBytes: Int
+    /// Body cap of `POST /v1/audio/transcriptions` only (audio is far larger than text).
+    let maxAudioBytes: Int
     let engineTimeout: Double
+    /// Bound of one transcription (queue wait plus decoding and recognition). Long recordings take minutes.
+    let transcribeTimeout: Double
     let engineName: String
     let session: String
     let label: String
@@ -53,7 +57,7 @@ struct ServerSettings: Sendable {
 }
 
 /// Everything a request handler needs. Translation goes through `gate` and `withTimeout`, speech
-/// through its own `speechGate`, so a long synthesis never holds a translation back.
+/// and transcription through their own gates, so a long synthesis never holds a translation back.
 /// The language catalog does not: it only queries `LanguageAvailability` (no sessions), and
 /// its ~16 s start-up warm-up must not hold the first translation behind it.
 final class ServerContext: Sendable {
@@ -61,13 +65,16 @@ final class ServerContext: Sendable {
     let gate = SerialGate()
     let speech: SpeechService
     let speechGate = SerialGate()
+    let transcription: TranscriptionService
+    let transcriptionGate = SerialGate()
     let catalog: LanguageCatalog
     let settings: ServerSettings
     let healthBody: String
 
-    init(engine: any TranslationEngine, speech: SpeechService, settings: ServerSettings) {
+    init(engine: any TranslationEngine, speech: SpeechService, transcription: TranscriptionService, settings: ServerSettings) {
         self.engine = engine
         self.speech = speech
+        self.transcription = transcription
         self.settings = settings
         self.catalog = LanguageCatalog(validate: { (s: StrategyOption?) throws(EngineError) in try engine.validateStrategy(s) }) { strategy, from in
             try await engine.languages(strategy: strategy, from: from)
@@ -94,6 +101,20 @@ final class ServerContext: Sendable {
         let gate = self.speechGate
         return try await withTimeout(seconds: settings.engineTimeout) {
             try await gate.run { try await operation(speech) }
+        }
+    }
+
+    /// Serialized, time-bounded transcription call on its own queue (decoding plus recognition).
+    func transcriptionCall<T: Sendable>(_ operation: @escaping @Sendable (TranscriptionService) async throws -> T) async throws(EngineError) -> T {
+        let transcription = self.transcription
+        let gate = self.transcriptionGate
+        let seconds = settings.transcribeTimeout
+        do {
+            return try await withTimeout(seconds: seconds) {
+                try await gate.run { try await operation(transcription) }
+            }
+        } catch {
+            throw TranscriptionTimeout.rewrite(error, seconds: seconds, local: false)
         }
     }
 }
@@ -129,9 +150,10 @@ extension HTTPServer {
         IO.warn("maclang serve: \(message)")
     }
 
-    static func run(settings: ServerSettings, engine: any TranslationEngine, speech: SpeechService) async -> Int32 {
+    static func run(settings: ServerSettings, engine: any TranslationEngine, speech: SpeechService,
+                    transcription: TranscriptionService) async -> Int32 {
         signal(SIGPIPE, SIG_IGN)
-        let context = ServerContext(engine: engine, speech: speech, settings: settings)
+        let context = ServerContext(engine: engine, speech: speech, transcription: transcription, settings: settings)
 
         func alreadyRunningOrFail(_ reason: String) -> Int32 {
             let clientHost = Config(host: settings.host, port: settings.port).clientHost
@@ -254,7 +276,7 @@ extension HTTPServer {
 
         let result: HTTPResult
         var logLine = "?"
-        switch await receiveHTTPRequest(conn, maxBody: context.settings.maxBodyBytes) {
+        switch await receiveHTTPRequest(conn, settings: context.settings) {
         case .none:
             return
         case .reject(let error):
@@ -287,8 +309,9 @@ extension HTTPServer {
     /// Method each known path accepts (for the 405 fix).
     private static let allowedMethod: [String: String] = [
         "/health": "GET", "/translate": "POST", "/detect": "POST", "/languages": "GET",
-        "/v1/audio/speech": "POST", "/voices": "GET",
+        "/v1/audio/speech": "POST", "/voices": "GET", "/v1/audio/transcriptions": "POST",
     ]
+    static let transcriptionPath = "/v1/audio/transcriptions"
 
     private static func route(_ req: HTTPRequest, path: String, context: ServerContext) async -> HTTPResult {
         let contentType = req.headers["content-type"]
@@ -312,7 +335,17 @@ extension HTTPServer {
                 return HTTPResult(status: 200, contentType: request.format.contentType, data: audio)
             case ("/voices", "GET"):
                 return try voices(query: req.path, context: context)
-            case ("/health", _), ("/translate", _), ("/detect", _), ("/languages", _), ("/v1/audio/speech", _), ("/voices", _):
+            case (transcriptionPath, "POST"):
+                let query = req.path.firstIndex(of: "?").map { String(req.path[req.path.index(after: $0)...]) }
+                let request = try Wire.decodeTranscription(body: req.body, contentType: contentType, query: query)
+                let text = try await context.transcriptionCall { service in
+                    try await service.transcribe(audio: request.audio, language: request.language)
+                }
+                switch request.format {
+                case .json: return HTTPResult(status: 200, body: Wire.jsonBody(Wire.transcription(text: text)))
+                case .text: return HTTPResult(status: 200, contentType: request.format.contentType, data: Data(text.utf8))
+                }
+            case ("/health", _), ("/translate", _), ("/detect", _), ("/languages", _), ("/v1/audio/speech", _), ("/voices", _), (transcriptionPath, _):
                 let allowed = allowedMethod[path] ?? "GET"
                 return errorResult(LangError(.methodNotAllowed, "method \(req.method) not allowed for \(path)",
                                              fix: "use \(allowed) \(path)", field: "method", received: req.method))
@@ -376,7 +409,7 @@ extension HTTPServer {
 
     /// Accumulate raw bytes until the headers plus `Content-Length` body bytes have arrived.
     /// A declared body above the cap is rejected from the headers alone.
-    private static func receiveHTTPRequest(_ conn: NWConnection, maxBody: Int) async -> Received {
+    private static func receiveHTTPRequest(_ conn: NWConnection, settings: ServerSettings) async -> Received {
         let sep = Data("\r\n\r\n".utf8)
         let headerCap = 65_536
         var buf = Data()
@@ -394,7 +427,13 @@ extension HTTPServer {
                         return .reject(LangError(.invalidRequest, "headers are not valid UTF-8", fix: "send ASCII/UTF-8 request headers"))
                     }
                     let headLines = head.components(separatedBy: "\r\n")
-                    let method = headLines.first?.split(separator: " ").first.map(String.init) ?? ""
+                    let requestLine = headLines.first?.split(separator: " ") ?? []
+                    let method = requestLine.first.map(String.init) ?? ""
+                    // The cap depends on the route: only a transcription upload (POST) gets the larger audio cap.
+                    let target = requestLine.count > 1 ? String(requestLine[1]) : ""
+                    let targetPath = target.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? target
+                    let forAudio = method == "POST" && targetPath == transcriptionPath
+                    let maxBody = forAudio ? settings.maxAudioBytes : settings.maxBodyBytes
                     var sawLength = false
                     for line in headLines.dropFirst() {
                         let lower = line.lowercased()
@@ -415,6 +454,12 @@ extension HTTPServer {
                         return .reject(Self.noLengthError)
                     }
                     if expected > maxBody {
+                        if forAudio {
+                            let mib = maxBody / (1024 * 1024)
+                            return .reject(LangError(.payloadTooLarge, "request body exceeds \(mib) MiB",
+                                                     fix: "split the recording into parts under \(mib) MiB, or start the server with a larger `serve --max-audio-mib`",
+                                                     field: "Content-Length", received: "\(expected)"))
+                        }
                         return .reject(LangError(.payloadTooLarge, "request body exceeds \(maxBody / 1024) KiB",
                                                  fix: "split the text into requests under \(maxBody / 1024) KiB, or start the server with a larger `serve --max-body-kib`",
                                                  field: "Content-Length", received: "\(expected)"))

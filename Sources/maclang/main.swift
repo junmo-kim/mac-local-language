@@ -16,7 +16,7 @@ func printUsage() {
       voices [--language L] [--format yaml|json]
       doctor [--format yaml|json]
       service install [--host H] [--port N] | uninstall | start | stop | status [--format yaml|json]
-      serve [--host H] [--port N] [--max-body-kib K] [--engine-timeout SEC]
+      serve [--host H] [--port N] [--max-body-kib K] [--max-audio-mib M] [--engine-timeout SEC]
       --version | --help
 
     TEXT is read from stdin when omitted. Data goes to stdout, errors to stderr as
