@@ -195,8 +195,37 @@ transcribe_checks() {
   fi
 }
 
+generate_checks() {
+  local tag=$1 start ms out st rc
+  # R-18: a real on-device completion through the login-session server. The first generation after a cold
+  # start loads the model (measured 44.9 s), so the budget is the CLI default of 120 s; the elapsed time is
+  # recorded so a cold start can be told from a warm one.
+  start=$(now_ms)
+  set +e; out=$("$bin" generate "대한민국의 수도는 어디인가요? 한 단어로." --timeout 120 2>"$MACLANG_HOME/err"); rc=$?; set -e
+  ms=$(( $(now_ms) - start ))
+  [[ $rc == 0 ]] || fail "R-18 ($tag) exit $rc after ${ms}ms: $(cat "$MACLANG_HOME/err")"
+  [[ "$out" == *서울* ]] || fail "R-18 ($tag) answer lacks 서울: [$out]"
+  (( ms < 120000 )) || fail "R-18 ($tag) took ${ms}ms (>= 120000ms)"
+  if (( ms >= 10000 )); then note "R-18 ($tag) cold start suspected: ${ms}ms"; else note "R-18 ($tag) warm: ${ms}ms"; fi
+  echo "R-18 ok ($tag): [$out] in ${ms}ms"
+  r18_ms="${r18_ms:-} ${ms}"
+
+  # R-19: an OpenAI-shaped request (system + user) gets a 200 completion with text in it.
+  start=$(now_ms)
+  st=$(curl -s --max-time 120 -o "$MACLANG_HOME/r19.json" -w '%{http_code}' -H 'Content-Type: application/json' \
+    -d '{"model":"gpt-4o","messages":[{"role":"system","content":"Answer in Korean in one short sentence."},{"role":"user","content":"What is the capital of South Korea?"}],"temperature":0.2,"max_tokens":100}' \
+    "$base/v1/chat/completions")
+  ms=$(( $(now_ms) - start ))
+  expect_eq "R-19 ($tag) status" "$st" 200
+  python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); c=d["choices"][0]["message"]["content"]; sys.exit(0 if d["object"]=="chat.completion" and d["model"]=="apple-on-device" and d["choices"][0]["finish_reason"]=="stop" and c.strip() else 1)' "$MACLANG_HOME/r19.json" \
+    || fail "R-19 ($tag) body: $(cat "$MACLANG_HOME/r19.json")"
+  echo "R-19 ok ($tag) in ${ms}ms: $(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["choices"][0]["message"]["content"])' "$MACLANG_HOME/r19.json")"
+  [[ "$(curl -s --max-time 5 "$base/v1/models")" == '{"object":"list","data":[{"id":"apple-on-device","object":"model","created":0,"owned_by":"apple"}]}' ]] || fail "R-19 ($tag) /v1/models"
+}
+
 speech_checks "auto-started server"
 transcribe_checks "auto-started server"
+generate_checks "auto-started server"
 
 # R-6: strategy (expected: low-latency not installed -> 69 not_installed; record what the OS does)
 set +e; "$bin" translate "hello" --from en --to ko --strategy low-latency >"$MACLANG_HOME/r6.out" 2>"$MACLANG_HOME/err"; rc=$?; set -e
@@ -246,9 +275,10 @@ expect_eq "R-7 session" "$(health_field session)" Aqua
 [[ ! -e "$MACLANG_HOME/bootstrap-request" && ! -e "$MACLANG_HOME/bootstrap-result" ]] || fail "R-7 handshake files left behind"
 echo "R-7 ok (pid $(health_field pid))"
 
-# R-13..R-17 again, now against the server launchd started itself.
+# R-13..R-19 again, now against the server launchd started itself.
 speech_checks "LaunchAgent server"
 transcribe_checks "LaunchAgent server"
+generate_checks "LaunchAgent server"
 
 # install-validation: an install that fails validation (new port held by another program) changes nothing.
 pid_before=$(health_field pid)
@@ -333,5 +363,5 @@ set +e
 [[ "$(launchctl print "gui/$uid" 2>/dev/null | grep -c 'maclang.e2e')" == 0 ]] || fail "launchd still lists maclang.e2e"
 [[ -z "$(pgrep -f 'maclang.e2e')" ]] || fail "maclang.e2e process still running"
 set -e
-echo "timings: R-1 ${r1_ms}ms, R-2 ${r2_ms}ms, last R-13 ${r13_ms}ms, last R-16 ${r16_ms}ms"
+echo "timings: R-1 ${r1_ms}ms, R-2 ${r2_ms}ms, last R-13 ${r13_ms}ms, last R-16 ${r16_ms}ms, R-18 (first, second)${r18_ms}ms"
 echo "ok: session e2e"

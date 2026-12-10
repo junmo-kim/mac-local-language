@@ -1,11 +1,12 @@
 # maclang
 
-On-device translation, language detection, speech synthesis and speech recognition for macOS, as a single Swift command-line tool.
+On-device translation, language detection, speech synthesis, speech recognition and text generation for macOS, as a single Swift command-line tool.
 
 - Translates with Apple's Translation framework. Text never leaves the Mac.
 - Detects languages with NaturalLanguage, in any session.
 - Speaks text with the system's voices (AVSpeechSynthesizer) and answers OpenAI-style `/v1/audio/speech` requests, so a voice assistant can use it as its TTS server.
 - Transcribes audio files with SpeechAnalyzer and answers OpenAI-style `/v1/audio/transcriptions` requests (multipart or raw audio), so scripts and voice assistants get speech-to-text without a cloud service.
+- Generates text with Apple's on-device language model (FoundationModels) and answers OpenAI-style `/v1/chat/completions` and `/v1/models` requests, so chat clients and scripts get a local LLM without a cloud service.
 - Serves a LibreTranslate-compatible HTTP API on localhost for other tools and scripts.
 
 No third-party dependencies. Requires macOS 26 or later on Apple silicon.
@@ -30,6 +31,8 @@ echo "Good morning" | maclang speak --speed 1.2 --out morning.wav && afplay morn
 maclang voices --language ko
 maclang transcribe meeting.m4a --language ko
 maclang transcribe --list-languages
+maclang generate "Summarize: …" --instructions "Answer in one sentence."
+echo "Name three fruits" | maclang generate --max-tokens 60 --format json
 maclang doctor
 ```
 
@@ -39,11 +42,13 @@ Common options: `--from LANG|auto` (default `auto`), `--to LANG`, `--strategy hi
 
 `transcribe` options: `FILE` (required; an audio file in WAV, AIFF, CAF, M4A/AAC, MP3 or FLAC, or `-` for the bytes on stdin), `--language L` (a code such as `ko` or `en-US`; optional when only one language is installed or the system language picks one), `--format text|json` (default `text`: the transcript and one newline; `json` prints exactly the HTTP body `{"text":"…"}`), `--timeout SEC` (default 600, because recognizing a long recording takes minutes), `--route auto|local|server`. `maclang transcribe --list-languages [--format yaml|json]` prints `installed` and `supported` recognition languages. Only installed languages work (see Limitations): any other one fails with `not_installed` (exit 69) and names the installed ones. A malformed code such as `korean` is `invalid_request` (exit 64) on `language`, with a pointer to `--list-languages`.
 
+`generate` options: `PROMPT` (stdin when omitted), `--instructions TEXT` (system-level directions), `--temperature T` (0 to 2), `--max-tokens N` (1 to 8192; the 8192-token context holds the prompt plus the response), `--format text|json` (default `text`: the completion and one newline; `json` prints an OpenAI chat completion like the HTTP body, with `usage` always 0), `--timeout SEC` (default 120, because the first call after a cold start loads the model and can take about 45 seconds), `--route auto|local|server`. Each call is a fresh, stateless session. A request the safety guardrails block fails with `content_blocked` (exit 65); a model that cannot run right now fails with `model_unavailable` (exit 75).
+
 Data goes to stdout and errors to stderr as `error: <message> (<code>)`.
 
 ## Why a server?
 
-Apple's Translation framework only works from a process that runs inside a graphical (Aqua) login session, and so does speech synthesis in practice. From SSH, a CI agent or another non-GUI context, a direct call never returns. So `maclang` decides per call (`translate`, `languages` and `speak` follow this table; `detect` and `voices` are always local):
+Apple's Translation framework only works from a process that runs inside a graphical (Aqua) login session, and so does speech synthesis in practice. From SSH, a CI agent or another non-GUI context, a direct call never returns. So `maclang` decides per call (`translate`, `languages`, `speak`, `transcribe` and `generate` follow this table; `detect` and `voices` are always local):
 
 | `--route` | engine | session | result |
 |---|---|---|---|
@@ -57,7 +62,7 @@ When forwarding, the CLI checks `GET /health` on the configured host and port. I
 
 ## HTTP API
 
-`maclang serve [--host H] [--port N] [--max-body-kib K] [--max-audio-mib M] [--engine-timeout SEC] [--transcribe-timeout SEC]` listens on `127.0.0.1:9091` by default (see `config.json` below). The real engine refuses to start outside a GUI session (exit 75).
+`maclang serve [--host H] [--port N] [--max-body-kib K] [--max-audio-mib M] [--engine-timeout SEC] [--generate-timeout SEC] [--transcribe-timeout SEC]` listens on `127.0.0.1:9091` by default (see `config.json` below). The real engine refuses to start outside a GUI session (exit 75).
 
 | Request | Notes |
 |---|---|
@@ -67,6 +72,8 @@ When forwarding, the CLI checks `GET /health` on the configured host and port. I
 | `GET /languages` | Optional `?strategy=`. Answers `[{"code","name","targets"}]`, targets limited to installed language packs. |
 | `POST /v1/audio/speech` | OpenAI-compatible speech. See below. |
 | `POST /v1/audio/transcriptions` | OpenAI-compatible speech recognition. See below. |
+| `POST /v1/chat/completions` | OpenAI-compatible chat completion (non-streaming). See below. |
+| `GET /v1/models` | `{"object":"list","data":[{"id":"apple-on-device","object":"model","created":0,"owned_by":"apple"}]}` |
 | `GET /voices` | Optional `?language=ko`. Answers `[{"id","name","language","quality"}]`, sorted by language, then quality (premium, enhanced, default), then id. |
 
 ### Speech
@@ -114,6 +121,32 @@ curl -s 'http://127.0.0.1:9091/v1/audio/transcriptions?language=ko&response_form
   -H 'Content-Type: audio/wav' --data-binary @speech.wav
 ```
 
+### Chat completions
+
+`POST /v1/chat/completions` takes the JSON of OpenAI's [create chat completion](https://platform.openai.com/docs/api-reference/chat/create) endpoint and answers with the on-device model:
+
+| field | rule |
+|---|---|
+| `messages` | required, non-empty. Each entry has a `role` (`system`, `developer`, `user`, `assistant`) and `content` (a string or `[{"type":"text","text":…}]`). The last entry must be a non-blank `user` message. Image parts are rejected (use `macvis ask` for images). `system` and `developer` messages become the model's instructions; earlier `user` and `assistant` turns are passed as a transcript before the last message |
+| `model` | accepted and ignored (the answer always says `apple-on-device`) |
+| `temperature` | optional, 0 to 2 |
+| `max_tokens`, `max_completion_tokens` | optional, 1 to 8192 (`max_completion_tokens` wins when both are sent) |
+| `stream` | `false` or omitted; `true` is `invalid_request` |
+| `n` | `1` only |
+| `response_format` | `{"type":"text"}` only |
+| `tools`, `tool_choice` | rejected with `invalid_request` |
+| `top_p`, `user`, `seed`, … | accepted and ignored |
+
+A `200` answers `{"id":"chatcmpl-…","object":"chat.completion","created":…,"model":"apple-on-device","choices":[{"index":0,"message":{"role":"assistant","content":"…"},"finish_reason":"stop"}],"usage":{…}}` in that key order. The on-device model does not report token counts, so every `usage` number is 0. Every request starts a new model session (the server keeps no conversation), runs on its own queue and is bounded by `serve --generate-timeout` (default 120 s). The `Authorization` header is ignored. Server logs show only the request line, never prompts or completions.
+
+```sh
+curl -s http://127.0.0.1:9091/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gpt-4o","messages":[{"role":"system","content":"Answer in one short sentence."},{"role":"user","content":"What is the capital of South Korea?"}]}'
+```
+
+OpenAI client libraries work by pointing their base URL at the server, for example `OpenAI(base_url="http://127.0.0.1:9091/v1", api_key="unused")` in Python.
+
 The API accepts JSON and `application/x-www-form-urlencoded` bodies with a `Content-Length` (multipart only on `/v1/audio/transcriptions`, no chunked uploads), sends no CORS headers, and is meant for local clients; it has no authentication, so keep it bound to loopback unless you know what you are doing.
 
 Errors are `{"error":"…","code":"…","fix":"…"}`, plus `"field"` and `"received"` (an echo of the offending input) when they apply, always in that key order. `error` is the human message (kept for LibreTranslate compatibility), `fix` is the next action to take. The CLI prints `error: <message> (<code>)` on stderr, followed by `fix:` (and `field:` / `received:`) lines; when it forwarded the request, those come from the server's answer. The table lists each code's default fix; many errors carry a more specific one.
@@ -127,6 +160,8 @@ Errors are `{"error":"…","code":"…","fix":"…"}`, plus `"field"` and `"rece
 | `payload_too_large` | 413 | 64 | split the text into smaller requests, or start the server with a larger `serve --max-body-kib` (audio uploads: `--max-audio-mib`) |
 | `unsupported_voice` | 400 | 69 | list voices with `maclang voices --language <code>` (HTTP: `GET /voices?language=<code>`) and pass an id or name, or omit voice for the best voice of the text's language |
 | `no_audio` | 422 | 65 | (speech) the voice produced no audio for this text; send text with speakable words (not only punctuation or symbols) or pick another voice (`maclang voices`); if every request fails, run `maclang doctor` and check the server log |
+| `content_blocked` | 422 | 65 | (generation) rephrase the prompt; Apple's on-device safety guardrails blocked this request or its response |
+| `model_unavailable` | 503 | 75 | (generation) if this Mac is locked, unlock it and retry; make sure Apple Intelligence is on (System Settings > Apple Intelligence & Siri); run `maclang doctor`. The message names the original framework error (for example `ModelManagerServices.ModelManagerError 1013`) or the availability reason |
 | `not_found` | 404 | 64 | use `GET /health`, `POST /translate`, `POST /detect`, `GET /languages`, `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`, `GET /voices`, `POST /v1/chat/completions` or `GET /v1/models` |
 | `method_not_allowed` | 405 | 64 | use the method listed for this path |
 | `timeout` | 504 | 75 | retry; for long texts raise `--timeout` (CLI) or `serve --engine-timeout` (transcription: `serve --transcribe-timeout`); check `maclang service status` |
@@ -134,7 +169,7 @@ Errors are `{"error":"…","code":"…","fix":"…"}`, plus `"field"` and `"rece
 | `invalid_config` | CLI only | 78 | fix or delete `config.json` in the maclang home (example: `{"host":"127.0.0.1","port":9091}`) or rerun `maclang service install --port <N>` |
 | `internal` | 500 | 1 | retry; if it persists, check the server log and `maclang doctor` |
 
-`--format json` on the CLI prints exactly the body the HTTP API returns. Server logs never contain request text, translations or voice choices.
+`--format json` on the CLI prints exactly the body the HTTP API returns (for `generate` over the server route; in-process runs make their own `id` and `created`). Server logs never contain request text, translations, prompts, completions or voice choices. A prompt that is too long for the 8192-token context is `invalid_request` on `messages`, and a prompt in a language the model does not support is `unsupported_language`.
 
 ## Run it as a service
 
@@ -154,6 +189,7 @@ State lives in `~/Library/Application Support/maclang` (`config.json`, `MacLang.
 - Output quality is that of Apple's on-device models, which tend to be literal.
 - Speech is `wav` or `pcm` only (24 kHz mono 16-bit); there is no mp3, opus, aac or flac, and no streaming. `speed` maps to the synthesizer's rate (0.5 x speed, capped at the rate's maximum of 1.0), whose tempo is not linear, so it is approximate; because the rate saturates at speed 2.0, speeds from 2.0 to 4.0 sound the same. Voices come from System Settings > Accessibility > Spoken Content > System Voice > Manage Voices; a voice you pick by name that is not installed is `unsupported_voice`. A text longer than a few hundred characters can exceed the default 30 s limit (`serve --engine-timeout`, `speak --timeout`). The API has no authentication, as above.
 - Transcription works only for languages whose speech model is already installed on the Mac (`maclang transcribe --list-languages` shows `installed` and `supported`). maclang never downloads models, and asking for another language fails with `not_installed` instead of the framework's misleading "Audio format is not supported". The answer is plain text only: no timestamps, no `verbose_json`, `srt` or `vtt`, no streaming, and no translation of the result. Like speech, it needs the graphical login session (outside it the CLI forwards to the server), and uploads over 25 MiB are refused.
+- Generation uses Apple's small on-device model: no streaming, no tool calling, no images, no JSON mode, `n` is 1 and `usage` is always 0. The context is 8192 tokens for prompt plus response. The first call after the model was unloaded can take about 45 seconds (`--timeout`, `serve --generate-timeout`), the following ones about a second. Like the other engines it needs the graphical login session. After a long time with the screen locked the framework has been seen to fail with `ModelManagerError 1013`; maclang reports it as `model_unavailable` with that code in the message instead of hiding it.
 - `MACLANG_ENGINE=mock` swaps in a fake engine for tests. It is not for real use.
 
 ## Development
