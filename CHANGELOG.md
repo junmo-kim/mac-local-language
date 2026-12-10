@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.0
 
 Chat completions stream and follow schemas, and transcripts carry timestamps. `"stream": true` sends the answer as server-sent events while the model writes it (`generate --stream` in the CLI), `response_format` `json_schema` constrains the answer to JSON that follows a JSON Schema subset (`generate --schema FILE`), and transcription returns `verbose_json`, `srt` and `vtt` with sentence timings (`transcribe --format`), so OpenAI clients that stream, ask for structured output or make subtitles work unchanged.
 

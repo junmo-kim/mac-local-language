@@ -105,6 +105,6 @@ struct PlistSpecTests {
         #expect(Version.mismatchWarning(server: "0.1.0", cli: "0.1.0") == nil)
         #expect(Version.mismatchWarning(server: "0.0.9", cli: "0.1.0")
                 == "warning: server 0.0.9 differs from CLI 0.1.0; run 'maclang service stop && maclang service start'")
-        #expect(Version.current == "0.2.0")
+        #expect(Version.current == "0.3.0")
     }
 }
