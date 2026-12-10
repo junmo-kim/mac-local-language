@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.2.0
 
 maclang now speaks, listens and writes. `speak`, `transcribe` and `generate` bring the Mac's on-device voices, speech recognizer and language model to the CLI and to OpenAI-style endpoints (`/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/chat/completions`), through the same login-session server as translation, so they work from SSH, agents and other machines too.
 

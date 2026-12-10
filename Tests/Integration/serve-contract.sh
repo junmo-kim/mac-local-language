@@ -69,7 +69,7 @@ server_pid=$started_pid
 # I-SRV-1: health fields
 h=$(curl -s "$base/health")
 expect_eq "I-SRV-1 status" "$(json_get 'd["status"]' <<<"$h")" ok
-expect_eq "I-SRV-1 version" "$(json_get 'd["version"]' <<<"$h")" 0.1.0
+expect_eq "I-SRV-1 version" "$(json_get 'd["version"]' <<<"$h")" 0.2.0
 expect_eq "I-SRV-1 pid" "$(json_get 'd["pid"]' <<<"$h")" "$server_pid"
 expect_eq "I-SRV-1 engine" "$(json_get 'd["engine"]' <<<"$h")" mock
 expect_eq "I-SRV-1 label" "$(json_get 'd["label"]' <<<"$h")" kim.junmo.maclang

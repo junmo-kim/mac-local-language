@@ -23,7 +23,7 @@ mock() { MACLANG_ENGINE=mock "$@"; }
 expect_fix() { grep -q '^fix: .*'"$2" "$1" || fail "fix line missing/wrong ($2): $(cat "$1")"; }
 
 # --version
-expect_eq "version" "$("$bin" --version)" "maclang 0.1.0"
+expect_eq "version" "$("$bin" --version)" "maclang 0.2.0"
 
 # I-CLI-1: text / json / yaml
 expect_eq "I-CLI-1 text" "$(mock "$bin" translate "hello" --from en --to ko)" "[mock en→ko] hello"
@@ -103,7 +103,7 @@ if [[ "$session" != "Aqua" ]]; then
   (( elapsed < 3000 )) || fail "I-CLI-10 took ${elapsed}ms"
   echo "$out" | grep -q '"translation"' && fail "I-CLI-10 translation key outside Aqua"
 fi
-echo "$out" | grep -q '"version":"0.1.0"' || fail "I-CLI-10 version"
+echo "$out" | grep -q '"version":"0.2.0"' || fail "I-CLI-10 version"
 for key in macos strategy_api engine home label bundle agent server; do
   echo "$out" | grep -q "\"$key\":" || fail "I-CLI-10 missing key $key"
 done
