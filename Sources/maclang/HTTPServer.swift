@@ -86,9 +86,28 @@ final class ServerContext: Sendable {
 }
 
 struct HTTPResult {
+    static let jsonContentType = "application/json; charset=utf-8"
+
     let status: Int
-    let body: String
+    let data: Data
+    let contentType: String
     var code: ErrorCode? = nil
+
+    /// A JSON or text response (the default content type).
+    init(status: Int, body: String, code: ErrorCode? = nil) {
+        self.status = status
+        self.data = Data(body.utf8)
+        self.contentType = Self.jsonContentType
+        self.code = code
+    }
+
+    /// A response with an explicit content type and binary body.
+    init(status: Int, contentType: String, data: Data, code: ErrorCode? = nil) {
+        self.status = status
+        self.data = data
+        self.contentType = contentType
+        self.code = code
+    }
 }
 
 extension HTTPServer {
@@ -234,7 +253,7 @@ extension HTTPServer {
             result = await route(req, path: path, context: context)
         }
         log("\(logLine) -> \(result.status)" + (result.code.map { " \($0.rawValue)" } ?? ""))
-        await sendHTTPResponse(conn, status: result.status, body: Data(result.body.utf8))
+        await sendHTTPResponse(conn, result: result)
         if result.code == .payloadTooLarge {
             // The client is probably still sending the oversized body. Closing now would reset the
             // connection and could discard the 413 it has not read yet, so read and discard until it
@@ -382,11 +401,12 @@ extension HTTPServer {
         catch { return .reject(LangError(.invalidRequest, "malformed HTTP request", fix: "send a well-formed HTTP/1.1 request, e.g. `curl -s -d 'q=Hello&source=auto&target=ko' http://127.0.0.1:9091/translate`")) }
     }
 
-    private static func sendHTTPResponse(_ conn: NWConnection, status: Int, body: Data) async {
+    private static func sendHTTPResponse(_ conn: NWConnection, result: HTTPResult) async {
+        let status = result.status
         let header = "HTTP/1.1 \(status) \(httpPhrase(status))\r\nConnection: close\r\n"
-            + "Content-Type: application/json; charset=utf-8\r\nContent-Length: \(body.count)\r\n\r\n"
+            + "Content-Type: \(result.contentType)\r\nContent-Length: \(result.data.count)\r\n\r\n"
         var resp = Data(header.utf8)
-        resp.append(body)
+        resp.append(result.data)
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
             conn.send(content: resp, completion: .contentProcessed { error in
                 if error != nil { log("send error (\(status))") }
