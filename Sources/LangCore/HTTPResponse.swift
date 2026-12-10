@@ -40,10 +40,10 @@ public enum HTTPResponseParser {
 }
 
 public enum HTTPRequestBuilder {
-    public static func build(method: String, path: String, host: String, body: Data?) -> Data {
+    public static func build(method: String, path: String, host: String, body: Data?, contentType: String = "application/json") -> Data {
         var head = "\(method) \(path) HTTP/1.1\r\nHost: \(host)\r\nConnection: close\r\n"
         if let body {
-            head += "Content-Type: application/json\r\nContent-Length: \(body.count)\r\n"
+            head += "Content-Type: \(contentType)\r\nContent-Length: \(body.count)\r\n"
         }
         head += "\r\n"
         var out = Data(head.utf8)
