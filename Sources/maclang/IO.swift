@@ -70,6 +70,11 @@ enum IO {
         writeData(Data(text.utf8))
     }
 
+    /// Binary output (audio) on the data fd.
+    static func emitData(_ data: Data) {
+        writeData(data)
+    }
+
     /// Keep caller-visible output separate from diagnostics written directly to fd 1 by
     /// Apple frameworks. The redirection lasts for the remaining process lifetime so delayed
     /// native messages cannot corrupt an already-written JSON or YAML response.

@@ -17,6 +17,9 @@ struct ServerClient: Sendable {
     let host: String
     let port: Int
 
+    /// Largest response read: a 4096-character wav is about 30 MiB.
+    static let maxResponseBytes = 64 * 1024 * 1024
+
     func request(method: String, path: String, body: Data?, timeout: TimeInterval) -> Result<HTTPResponse, ClientFailure> {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
@@ -47,7 +50,7 @@ struct ServerClient: Sendable {
             let sent = Self.sendAll(fd, [UInt8](payload), deadline)
             var data = Data()
             var buf = [UInt8](repeating: 0, count: 16_384)
-            while data.count < 16 * 1024 * 1024 {
+            while data.count < Self.maxResponseBytes {
                 guard Self.wait(fd, POLLIN, deadline) else { return .failure(.timeout) }
                 let n = read(fd, &buf, buf.count)
                 if n <= 0 { break }

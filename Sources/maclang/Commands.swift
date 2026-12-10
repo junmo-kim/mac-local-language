@@ -7,10 +7,18 @@ import Darwin
 
 let environment = ProcessInfo.processInfo.environment
 
-private func readText(_ args: ParsedArgs) throws -> String {
+/// Example invocations quoted in `readText`'s fixes.
+private struct TextExamples {
+    let quoted: String
+    let piped: String
+    static let translate = TextExamples(quoted: "maclang translate \"Hello world\" --to ko", piped: "echo Hello | maclang translate --to ko")
+    static let speak = TextExamples(quoted: "maclang speak \"Hello world\" --out speech.wav", piped: "echo Hello | maclang speak --out speech.wav")
+}
+
+private func readText(_ args: ParsedArgs, examples: TextExamples = .translate) throws -> String {
     guard args.positionals.count <= 1 else {
         throw CLIError("expected a single TEXT argument (quote it), got \(args.positionals.count)",
-                       fix: "quote the text: `maclang translate \"Hello world\" --to ko`, or pipe it on stdin", field: "TEXT", received: args.positionals.joined(separator: " "))
+                       fix: "quote the text: `\(examples.quoted)`, or pipe it on stdin", field: "TEXT", received: args.positionals.joined(separator: " "))
     }
     var text: String
     if let given = args.firstPositional {
@@ -20,7 +28,8 @@ private func readText(_ args: ParsedArgs) throws -> String {
         if text.hasSuffix("\r\n") { text.removeLast(2) } else if text.hasSuffix("\n") { text.removeLast() }
     }
     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-        throw CLIError("input text is empty", fix: "pass non-blank text: `maclang translate \"Hello\" --to ko` or `echo Hello | maclang translate --to ko`", field: "TEXT", received: "")
+        let hello = examples.quoted.replacingOccurrences(of: "Hello world", with: "Hello")
+        throw CLIError("input text is empty", fix: "pass non-blank text: `\(hello)` or `\(examples.piped)`", field: "TEXT", received: "")
     }
     return text
 }
@@ -285,6 +294,114 @@ enum LanguagesCommand {
             }
         }
         IO.emitText(render(Wire.languages(entries), as: format))
+        return 0
+    }
+}
+
+// MARK: - speak
+
+enum SpeakCommand {
+    static let help = """
+    maclang speak [TEXT] --out FILE|- [--voice V] [--language L] [--speed X] [--format wav|pcm]
+                  [--timeout SEC] [--route auto|local|server]
+
+    Speak TEXT (or stdin when TEXT is omitted) with an on-device voice and write the audio to FILE,
+    or to stdout with `--out -`. --format wav (default) is 16-bit mono 24 kHz WAV; pcm is the same
+    samples without a header. --voice takes an id or a name from `maclang voices` (default: the best
+    voice for the text's language), --speed 0.25 to 4.0 (default 1.0, approximate; the
+    synthesizer's rate saturates at 2.0, so 2.0 to 4.0 sound the same), --timeout defaults to 30. Text that produces no audio fails with no_audio (exit 65).
+    Outside a GUI login session the request is forwarded to the login-session server (--route).
+    """
+
+    static func run(_ rest: [String]) async throws -> Int32 {
+        let args = ArgParser.parse(rest, booleanFlags: ["help"])
+        if wantsHelp(args) { IO.emitText(help + "\n"); return 0 }
+
+        guard let out = try optString(args, "out") else {
+            throw CLIError("missing required option: --out", fix: "write to a file with `--out speech.wav`, or to stdout with `--out -`", field: "--out")
+        }
+        let format = try speechFormat(args)
+        let speed = try speechSpeed(args)
+        let languageCode = try voiceLanguage(args)
+        let voice = try optString(args, "voice")
+        let timeout = try optDouble(args, "timeout") ?? 30
+        let route = try resolveRoute(args)
+        let text = try readText(args, examples: .speak)
+        do { try SpeechInput.validate(text, field: "TEXT") } catch { throw CLIError(error) }
+        let request = SpeechRequest(input: text, voice: voice, language: languageCode, speed: speed, format: format)
+
+        let audio: Data
+        if route == .local {
+            let service = SpeechService(engine: EngineFactory.makeSpeech(env: environment))
+            do { audio = try await withTimeout(seconds: timeout) { try await service.speak(request) } }
+            catch { throw CLIError(error) }
+        } else {
+            var payload: [String: Any] = ["input": text, "speed": speed, "response_format": format.rawValue]
+            if let voice { payload["voice"] = voice }
+            if let languageCode { payload["language"] = languageCode }
+            let body = try JSONSerialization.data(withJSONObject: payload)
+            let response = try Forward.call(method: "POST", path: "/v1/audio/speech", body: body, timeout: timeout)
+            guard SpeechResponseCheck.matches(contentType: response.headers["content-type"], format: format) else {
+                throw CLIError("malformed server response", code: .internalError,
+                               fix: "the server answered with an unexpected body; compare `maclang --version` with the server version (`maclang service status`) and restart it with `maclang service stop && maclang service start`")
+            }
+            audio = response.body
+        }
+
+        if out == "-" {
+            IO.emitData(audio)
+        } else {
+            do { try audio.write(to: URL(fileURLWithPath: out), options: .atomic) }
+            catch {
+                throw CLIError("could not write \(out): \((error as NSError).localizedDescription)",
+                               fix: "choose a writable path in an existing directory, e.g. `--out speech.wav`, or write to stdout with `--out -`",
+                               field: "--out", received: out)
+            }
+        }
+        return 0
+    }
+
+    private static func speechFormat(_ args: ParsedArgs) throws -> SpeechFormat {
+        guard let raw = try optString(args, "format") else { return .wav }
+        guard let format = SpeechFormat(rawValue: raw) else {
+            throw CLIError("invalid --format: \(raw) (expected wav|pcm)", fix: "use `--format wav` (16-bit mono 24 kHz) or `--format pcm` (raw s16le 24 kHz); mp3/opus/aac/flac are not supported", field: "--format", received: raw)
+        }
+        return format
+    }
+
+    private static func speechSpeed(_ args: ParsedArgs) throws -> Double {
+        if args.flag("speed") { throw CLIError("--speed requires a value", fix: "pass a number from 0.25 to 4.0, e.g. `--speed 1.2`", field: "--speed") }
+        guard let raw = args.option("speed") else { return 1.0 }
+        guard let value = Double(raw), value.isFinite, (0.25...4.0).contains(value) else {
+            throw CLIError("invalid --speed: \(raw) (expected a number from 0.25 to 4.0)", fix: "use a number from 0.25 to 4.0, e.g. `--speed 1.2`, or omit it", field: "--speed", received: raw)
+        }
+        return value
+    }
+}
+
+private func voiceLanguage(_ args: ParsedArgs) throws -> String? {
+    guard let raw = try optString(args, "language") else { return nil }
+    do { return try VoiceLanguage.normalize(raw, field: "--language") } catch { throw CLIError(error) }
+}
+
+// MARK: - voices
+
+enum VoicesCommand {
+    static let help = """
+    maclang voices [--language L] [--format yaml|json]
+
+    List the installed speech voices (id, name, language, quality), best first within each language.
+    --language keeps the voices whose language starts with L (for example ko). Always local, works in any
+    session. --format json prints exactly what the HTTP GET /voices endpoint returns.
+    """
+
+    static func run(_ rest: [String]) async throws -> Int32 {
+        let args = ArgParser.parse(rest, booleanFlags: ["help"])
+        if wantsHelp(args) { IO.emitText(help + "\n"); return 0 }
+        let format = try resolveFormat(args, default: .yaml, allowed: [.json, .yaml])
+        let languageCode = try voiceLanguage(args)
+        let voices = VoiceInfo.filter(EngineFactory.makeSpeech(env: environment).voices(), language: languageCode)
+        IO.emitText(render(Wire.voices(voices), as: format))
         return 0
     }
 }

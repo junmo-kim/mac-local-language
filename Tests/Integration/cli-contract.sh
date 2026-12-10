@@ -108,6 +108,98 @@ for key in macos strategy_api engine home label bundle agent server; do
   echo "$out" | grep -q "\"$key\":" || fail "I-CLI-10 missing key $key"
 done
 
+# --- speech (mock engine) ---
+wav_info() { python3 -I -c 'import sys,wave; w=wave.open(sys.argv[1]); print(w.getnchannels(), w.getsampwidth()*8, w.getframerate(), w.getnframes())' "$1"; }
+
+# I-CLI-11: speak writes a 24 kHz mono 16-bit wav and prints nothing
+set +e; mock "$bin" speak "안녕하세요" --out "$MACLANG_HOME/f.wav" >"$MACLANG_HOME/out" 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-11 exit" "$rc" "0"
+[[ ! -s "$MACLANG_HOME/out" ]] || fail "I-CLI-11 stdout not empty"
+[[ ! -s "$MACLANG_HOME/err" ]] || fail "I-CLI-11 stderr not empty: $(cat "$MACLANG_HOME/err")"
+read -r ch bits rate frames <<<"$(wav_info "$MACLANG_HOME/f.wav")"
+expect_eq "I-CLI-11 wav format" "$ch $bits $rate" "1 16 24000"
+(( frames > 5000 )) || fail "I-CLI-11 frames $frames"
+[[ "$(head -c 4 "$MACLANG_HOME/f.wav")" == "RIFF" ]] || fail "I-CLI-11 RIFF"
+# an existing file is replaced; text can be given after the options too
+mock "$bin" speak --out "$MACLANG_HOME/f.wav" "hello there" --voice Mockb
+expect_eq "I-CLI-11 replaced" "$(wav_info "$MACLANG_HOME/f.wav" | cut -d' ' -f1-3)" "1 16 24000"
+
+# I-CLI-12: --out - sends raw pcm to stdout; stdin is the text source
+printf 'hi\n' | mock "$bin" speak --out - --format pcm --voice Mockb >"$MACLANG_HOME/out.pcm" 2>"$MACLANG_HOME/err"
+n=$(wc -c <"$MACLANG_HOME/out.pcm" | tr -d ' ')
+(( n >= 4798 && n <= 4802 )) || fail "I-CLI-12 pcm bytes $n"   # 2 characters x 0.05 s x 24000 Hz x 2 bytes
+[[ ! -s "$MACLANG_HOME/err" ]] || fail "I-CLI-12 stderr not empty: $(cat "$MACLANG_HOME/err")"
+mock "$bin" speak "hello" --out - --voice Mockb 2>/dev/null | head -c 4 | grep -q RIFF || fail "I-CLI-12 wav on stdout"
+
+# I-CLI-11: the 4096-character limit of the HTTP API holds on every route of the CLI
+long_text=$(python3 -I -c 'print("a" * 4097)')
+for route in local server; do
+  set +e; mock "$bin" speak "$long_text" --out "$MACLANG_HOME/long.wav" --route $route >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+  expect_eq "I-CLI-11 4097 characters ($route) exit" "$rc" "64"
+  grep -q '^field: TEXT$' "$MACLANG_HOME/err" || fail "I-CLI-11 4097 characters ($route) field: $(cat "$MACLANG_HOME/err")"
+  grep -q '^received: 4097 characters$' "$MACLANG_HOME/err" || fail "I-CLI-11 4097 characters ($route) received: $(cat "$MACLANG_HOME/err")"
+  expect_fix "$MACLANG_HOME/err" '4096'
+  [[ ! -e "$MACLANG_HOME/long.wav" ]] || fail "I-CLI-11 4097 characters ($route) wrote a file"
+done
+python3 -I -c 'print("a" * 4096)' | mock "$bin" speak --out "$MACLANG_HOME/ok4096.wav" --route local || fail "I-CLI-11 4096 characters must pass"
+
+# I-CLI-11: --help says that rate saturates at speed 2.0
+"$bin" speak --help | tr '\n' ' ' | grep -q 'saturates at 2.0' || fail "I-CLI-11 speak --help must say that the rate saturates at --speed 2.0"
+
+# I-CLI-13: errors carry a fix; usage 64, unknown voice 69
+set +e; mock "$bin" speak "hello" >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-13 --out missing exit" "$rc" "64"
+expect_fix "$MACLANG_HOME/err" '--out speech.wav'
+grep -q '^field: --out$' "$MACLANG_HOME/err" || fail "I-CLI-13 --out field: $(cat "$MACLANG_HOME/err")"
+set +e; mock "$bin" speak "hello" --out - --format mp3 >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-13 --format mp3 exit" "$rc" "64"
+grep -q '^received: mp3$' "$MACLANG_HOME/err" || fail "I-CLI-13 format echo: $(cat "$MACLANG_HOME/err")"
+expect_fix "$MACLANG_HOME/err" 'wav'
+set +e; mock "$bin" speak "hello" --out - --speed 9 >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-13 --speed 9 exit" "$rc" "64"
+grep -q '^field: --speed$' "$MACLANG_HOME/err" || fail "I-CLI-13 speed field: $(cat "$MACLANG_HOME/err")"
+set +e; mock "$bin" speak "안녕하세요" --out "$MACLANG_HOME/nope.wav" --voice nope >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-13 --voice nope exit" "$rc" "69"
+grep -q 'unsupported_voice' "$MACLANG_HOME/err" || fail "I-CLI-13 voice stderr"
+expect_fix "$MACLANG_HOME/err" 'maclang voices'
+[[ ! -e "$MACLANG_HOME/nope.wav" ]] || fail "I-CLI-13 file written despite the error"
+set +e; mock "$bin" speak "   " --out - >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-13 blank exit" "$rc" "64"
+expect_fix "$MACLANG_HOME/err" 'maclang speak'
+set +e; printf '' | mock "$bin" speak --out - >/dev/null 2>&1; rc=$?; set -e
+expect_eq "I-CLI-13 empty stdin exit" "$rc" "64"
+set +e; mock "$bin" speak "hello" --out "$MACLANG_HOME/no-such-dir/x.wav" >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-13 unwritable exit" "$rc" "64"
+grep -q '^field: --out$' "$MACLANG_HOME/err" || fail "I-CLI-13 unwritable field: $(cat "$MACLANG_HOME/err")"
+set +e; mock "$bin" speak "hello" --out - --language xx-INVALID >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-13 --language exit" "$rc" "64"
+set +e; mock "$bin" speak "hello" --out - --language ja >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-13 language without voice exit" "$rc" "69"
+"$bin" speak --help | grep -q -- '--out' || fail "I-CLI-13 speak --help"
+"$bin" voices --help | grep -q -- '--language' || fail "I-CLI-13 voices --help"
+"$bin" --help | grep -q '^  speak ' || fail "I-CLI-13 usage lists speak"
+"$bin" --help | grep -q '^  voices ' || fail "I-CLI-13 usage lists voices"
+set +e; unknown=$("$bin" bogus 2>&1 >/dev/null); set -e
+[[ "$unknown" == *"speak, voices"* ]] || fail "I-CLI-13 unknown command lists speak, voices: $unknown"
+
+# I-CLI-14: no audio is exit 65, never an empty file
+set +e; mock "$bin" speak "[[silent]]" --out "$MACLANG_HOME/silent.wav" --voice Mocka >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-14 exit" "$rc" "65"
+grep -q '(no_audio)' "$MACLANG_HOME/err" || fail "I-CLI-14 stderr: $(cat "$MACLANG_HOME/err")"
+expect_fix "$MACLANG_HOME/err" 'maclang doctor'
+[[ ! -e "$MACLANG_HOME/silent.wav" ]] || fail "I-CLI-14 wrote a file"
+
+# I-CLI-15: voices, same JSON as GET /voices
+expect_eq "I-CLI-15 json" "$(mock "$bin" voices --format json)" \
+  '[{"id":"mock.en","name":"Mockb","language":"en-US","quality":"default"},{"id":"mock.ko.premium","name":"Mocka (Premium)","language":"ko-KR","quality":"premium"},{"id":"mock.ko.compact","name":"Mocka","language":"ko-KR","quality":"default"}]'
+expect_eq "I-CLI-15 ko ids" "$(mock "$bin" voices --language ko --format json | python3 -I -c 'import json,sys; print([v["id"] for v in json.load(sys.stdin)])')" "['mock.ko.premium', 'mock.ko.compact']"
+expect_eq "I-CLI-15 yaml" "$(mock "$bin" voices --language en | grep -c '^  id: mock.en$')" 1
+expect_eq "I-CLI-15 empty" "$(mock "$bin" voices --language ja --format json)" "[]"
+set +e; mock "$bin" voices --language xx-INVALID >/dev/null 2>&1; rc=$?; set -e
+expect_eq "I-CLI-15 bad language exit" "$rc" "64"
+set +e; mock "$bin" voices --format text >/dev/null 2>&1; rc=$?; set -e
+expect_eq "I-CLI-15 bad format exit" "$rc" "64"
+
 # --- server route (mock server on 19091, config.json points the CLI at it) ---
 lsof -nP -iTCP:$port -sTCP:LISTEN >/dev/null 2>&1 && fail "port $port is busy"
 printf '{"host":"127.0.0.1","port":%d}' "$port" >"$MACLANG_HOME/config.json"
@@ -149,6 +241,19 @@ for fmt in json yaml; do
   expect_eq "I-CLI-5 languages $fmt" "$(mock "$bin" languages --format $fmt --route server)" "$(mock "$bin" languages --format $fmt --route local)"
   expect_eq "I-CLI-5 languages --from $fmt" "$(mock "$bin" languages --from ko --format $fmt --route server)" "$(mock "$bin" languages --from ko --format $fmt --route local)"
 done
+
+# I-CLI-16: --route server returns the same bytes as the local route (wav and pcm), and voices need no server
+mock "$bin" speak "안녕하세요" --out "$MACLANG_HOME/local.wav" --route local
+mock "$bin" speak "안녕하세요" --out "$MACLANG_HOME/server.wav" --route server
+cmp -s "$MACLANG_HOME/local.wav" "$MACLANG_HOME/server.wav" || fail "I-CLI-16 wav differs between routes"
+mock "$bin" speak "hello" --voice Mockb --speed 1.5 --format pcm --out - --route local >"$MACLANG_HOME/local.pcm"
+mock "$bin" speak "hello" --voice Mockb --speed 1.5 --format pcm --out - --route server >"$MACLANG_HOME/server.pcm"
+cmp -s "$MACLANG_HOME/local.pcm" "$MACLANG_HOME/server.pcm" || fail "I-CLI-16 pcm differs between routes"
+set +e; mock "$bin" speak "안녕하세요" --out - --voice nope --route server >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-16 server error exit" "$rc" "69"
+grep -q '^field: voice$' "$MACLANG_HOME/err" || fail "I-CLI-16 server field: $(cat "$MACLANG_HOME/err")"
+set +e; mock "$bin" speak "[[silent]]" --out - --voice Mocka --route server >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-16 server no_audio exit" "$rc" "65"
 
 # I-CLI-7: server error codes map to exit codes
 set +e; mock "$bin" translate "x" --from en --to xx --route server >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
