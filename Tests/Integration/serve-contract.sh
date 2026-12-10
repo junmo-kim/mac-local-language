@@ -277,6 +277,62 @@ expect_eq "I-SRV-18 ko ids" "$(json_get '[v["id"] for v in d]' <<<"$(body_of "$r
 r=$(req "$base/voices?language=ja")
 expect_eq "I-SRV-18 ja empty" "$(body_of "$r")" "[]"
 
+# --- chat completions (mock engine) ---
+chat="$base/v1/chat/completions"
+chatreq() { curl -s --max-time 20 -w '\n%{http_code}' -H 'Content-Type: application/json' "$@"; }
+
+# I-SRV-25: OpenAI-shaped request -> 200 completion; the model list
+r=$(chatreq -D "$work/hdr" -H 'Authorization: Bearer x' -d '{"model":"gpt-4o","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}],"temperature":0.2,"max_tokens":50,"stream":false,"user":"u"}' "$chat")
+expect_eq "I-SRV-25 status" "$(status_of "$r")" 200
+expect_eq "I-SRV-25 content-type" "$(header_of "$work/hdr" Content-Type)" "application/json; charset=utf-8"
+expect_eq "I-SRV-25 keys" "$(json_get 'list(d)' <<<"$(body_of "$r")")" "['id', 'object', 'created', 'model', 'choices', 'usage']"
+expect_eq "I-SRV-25 content" "$(json_get 'd["choices"][0]["message"]["content"]' <<<"$(body_of "$r")")" "[mock] (be brief) hi"
+expect_eq "I-SRV-25 shape" "$(json_get '[d["object"], d["model"], d["choices"][0]["index"], d["choices"][0]["message"]["role"], d["choices"][0]["finish_reason"], d["usage"]]' <<<"$(body_of "$r")")" "['chat.completion', 'apple-on-device', 0, 'assistant', 'stop', {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0}]"
+expect_eq "I-SRV-25 id" "$(json_get '__import__("re").fullmatch(r"chatcmpl-[0-9a-f]{32}", d["id"]) is not None' <<<"$(body_of "$r")")" True
+expect_eq "I-SRV-25 created" "$(json_get 'abs(d["created"] - __import__("time").time()) < 60' <<<"$(body_of "$r")")" True
+r=$(chatreq -d '{"messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}]}' "$chat")
+expect_eq "I-SRV-25 parts" "$(json_get 'd["choices"][0]["message"]["content"]' <<<"$(body_of "$r")")" "[mock] a
+b"
+r=$(chatreq -d '{"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"c"}]}' "$chat")
+expect_eq "I-SRV-25 history" "$(json_get 'd["choices"][0]["message"]["content"]' <<<"$(body_of "$r")")" "[mock] Conversation so far:
+User: a
+Assistant: b
+
+User: c"
+r=$(req -D "$work/hdr" "$base/v1/models")
+expect_eq "I-SRV-25 models status" "$(status_of "$r")" 200
+expect_eq "I-SRV-25 models body" "$(body_of "$r")" '{"object":"list","data":[{"id":"apple-on-device","object":"model","created":0,"owned_by":"apple"}]}'
+
+# I-SRV-26: errors are JSON with the standard shape
+r=$(chatreq -d '{"messages":[{"role":"user","content":"hi"}],"stream":true}' "$chat")
+expect_eq "I-SRV-26 stream status" "$(status_of "$r")" 400
+expect_eq "I-SRV-26 stream body" "$(json_get '[d["code"], d["field"], d["received"], d["fix"]]' <<<"$(body_of "$r")")" "['invalid_request', 'stream', 'true', 'set \"stream\": false (maclang returns the whole completion)']"
+r=$(chatreq -d '{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}' "$chat")
+expect_eq "I-SRV-26 image" "$(json_get '[d["code"], d["field"], "macvis ask" in d["fix"]]' <<<"$(body_of "$r")")" "['invalid_request', 'messages[0].content', True]"
+r=$(chatreq -d '{"messages":[{"role":"user","content":"x [[blocked]]"}]}' "$chat")
+expect_eq "I-SRV-26 blocked status" "$(status_of "$r")" 422
+expect_eq "I-SRV-26 blocked code" "$(json_get 'd["code"]' <<<"$(body_of "$r")")" content_blocked
+r=$(chatreq -D "$work/hdr" -d '{"messages":[{"role":"user","content":"[[unavailable]]"}]}' "$chat")
+expect_eq "I-SRV-26 unavailable status line" "$(head -n 1 "$work/hdr" | tr -d '\r')" "HTTP/1.1 503 Service Unavailable"
+expect_eq "I-SRV-26 unavailable status" "$(status_of "$r")" 503
+expect_eq "I-SRV-26 unavailable body" "$(json_get '[d["code"], "1013" in d["error"], "maclang doctor" in d["fix"]]' <<<"$(body_of "$r")")" "['model_unavailable', True, True]"
+r=$(chatreq -d '{"messages":[{"role":"assistant","content":"x"}]}' "$chat")
+expect_eq "I-SRV-26 last role" "$(json_get '[d["code"], d["field"], d["received"]]' <<<"$(body_of "$r")")" "['invalid_request', 'messages', 'assistant']"
+r=$(chatreq -d '{"messages":[{"role":"user","content":"x"}],"temperature":3}' "$chat")
+expect_eq "I-SRV-26 temperature" "$(json_get '[d["field"], d["received"]]' <<<"$(body_of "$r")")" "['temperature', '3']"
+r=$(chatreq -d '{"messages":[{"role":"user","content":"x"}],"tools":[]}' "$chat")
+expect_eq "I-SRV-26 tools" "$(json_get 'd["field"]' <<<"$(body_of "$r")")" tools
+r=$(req "$chat")
+expect_eq "I-SRV-26 405 status" "$(status_of "$r")" 405
+expect_eq "I-SRV-26 405 body" "$(json_get '[d["code"], d["fix"], d["received"]]' <<<"$(body_of "$r")")" "['method_not_allowed', 'use POST /v1/chat/completions', 'GET']"
+r=$(req -X POST "$base/v1/models")
+expect_eq "I-SRV-26 405 models" "$(json_get 'd["fix"]' <<<"$(body_of "$r")")" "use GET /v1/models"
+grep -q 'POST /v1/chat/completions -> 200' "$work/server.log" || fail "I-SRV-26 chat request log line missing"
+grep -q 'POST /v1/chat/completions -> 422 content_blocked' "$work/server.log" || fail "I-SRV-26 blocked log line missing"
+grep -q 'POST /v1/chat/completions -> 503 model_unavailable' "$work/server.log" || fail "I-SRV-26 unavailable log line missing"
+grep -q 'GET /v1/models -> 200' "$work/server.log" || fail "I-SRV-26 models log line missing"
+if grep -q -e 'be brief' -e 'Conversation so far' -e 'mock\]' "$work/server.log"; then fail "I-SRV-26 the server log contains prompt or completion text"; fi
+
 # --- transcription (mock engine) ---
 make_wav() { python3 -I -c 'import sys,wave,struct; w=wave.open(sys.argv[1],"wb"); w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(b"".join(struct.pack("<h", (i%100)*50) for i in range(int(sys.argv[2])))); w.close()' "$1" "$2"; }
 make_wav "$work/t.wav" 16000
@@ -539,6 +595,53 @@ elapsed=$(( $(now_ms) - start ))
 kill -TERM "$sq_pid"; wait "$sq_pid" 2>/dev/null || true
 unset MACLANG_MOCK_DELAY_MS
 
+# I-SRV-27: a stuck generation is bounded by --generate-timeout (not --engine-timeout)
+export MACLANG_MOCK_DELAY_MS=3000
+server_args="--generate-timeout 1"
+start_server "$work/gen-timeout.log"
+gto_pid=$started_pid
+server_args=""
+start=$(now_ms)
+r=$(chatreq -d '{"messages":[{"role":"user","content":"hi"}]}' "$chat")
+elapsed=$(( $(now_ms) - start ))
+expect_eq "I-SRV-27 status" "$(status_of "$r")" 504
+expect_eq "I-SRV-27 code" "$(json_get 'd["code"]' <<<"$(body_of "$r")")" timeout
+(( elapsed < 2500 )) || fail "I-SRV-27 took ${elapsed}ms"
+kill -TERM "$gto_pid"; wait "$gto_pid" 2>/dev/null || true
+unset MACLANG_MOCK_DELAY_MS
+# the generation default (120 s) is independent of --engine-timeout: a 1 s engine timeout does not cut a 1.5 s generation
+export MACLANG_MOCK_DELAY_MS=1500
+server_args="--engine-timeout 1"
+start_server "$work/gen-independent.log"
+gi_pid=$started_pid
+server_args=""
+r=$(chatreq -d '{"messages":[{"role":"user","content":"hi"}]}' "$chat")
+expect_eq "I-SRV-27 independent of --engine-timeout" "$(status_of "$r")" 200
+kill -TERM "$gi_pid"; wait "$gi_pid" 2>/dev/null || true
+unset MACLANG_MOCK_DELAY_MS
+
+# I-SRV-28: generation has its own queue (1500 ms each; run together with translation < 2800 ms, two generations one after the other)
+export MACLANG_MOCK_DELAY_MS=1500
+start_server "$work/gen-queues.log"
+gq_pid=$started_pid
+start=$(now_ms)
+curl -s --max-time 10 -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":"hi"}]}' "$chat" >"$work/gq-chat.status" &
+j1=$!
+curl -s --max-time 10 -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"q":"x","source":"en","target":"ko"}' "$base/translate" >"$work/gq-tr.status" &
+j2=$!
+wait "$j1" "$j2"
+elapsed=$(( $(now_ms) - start ))
+expect_eq "I-SRV-28 statuses" "$(cat "$work/gq-chat.status") $(cat "$work/gq-tr.status")" "200 200"
+(( elapsed < 2800 )) || fail "I-SRV-28 queues are not separate (${elapsed}ms)"
+(( elapsed >= 1400 )) || fail "I-SRV-28 mock delay not applied (${elapsed}ms)"
+start=$(now_ms)
+for i in 1 2; do curl -s --max-time 10 -o /dev/null -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":"hi"}]}' "$chat" & done
+wait $(jobs -p | grep -v "^$gq_pid$")
+elapsed=$(( $(now_ms) - start ))
+(( elapsed >= 2900 )) || fail "I-SRV-28 two generations were not serialized (${elapsed}ms)"
+kill -TERM "$gq_pid"; wait "$gq_pid" 2>/dev/null || true
+unset MACLANG_MOCK_DELAY_MS
+
 # I-SRV-10: another program holds the port -> exit 1
 holder_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 python3 -I "$holder_dir/port-holder.py" $port "$work/holder.err" &
@@ -566,6 +669,8 @@ expect_eq "bad --port exit" "$rc" 64
 set +e; MACLANG_ENGINE=mock "$bin" serve --port $port --max-audio-mib 0 2>/dev/null; rc=$?; set -e
 expect_eq "bad --max-audio-mib exit" "$rc" 64
 for bad in 0 -1 abc 86401; do
+  set +e; MACLANG_ENGINE=mock "$bin" serve --port $port --generate-timeout "$bad" 2>/dev/null; rc=$?; set -e
+  expect_eq "bad --generate-timeout $bad exit" "$rc" 64
   set +e; MACLANG_ENGINE=mock "$bin" serve --port $port --transcribe-timeout "$bad" 2>/dev/null; rc=$?; set -e
   expect_eq "bad --transcribe-timeout $bad exit" "$rc" 64
 done

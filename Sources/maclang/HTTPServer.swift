@@ -47,6 +47,9 @@ struct ServerSettings: Sendable {
     /// Body cap of `POST /v1/audio/transcriptions` only (audio is far larger than text).
     let maxAudioBytes: Int
     let engineTimeout: Double
+    /// Bound of one chat completion (queue wait plus the call). Separate from `engineTimeout` because the
+    /// first call after a cold start loads the model, which takes around 45 seconds.
+    let generateTimeout: Double
     /// Bound of one transcription (queue wait plus decoding and recognition). Long recordings take minutes.
     let transcribeTimeout: Double
     let engineName: String
@@ -56,8 +59,8 @@ struct ServerSettings: Sendable {
     let supervised: Bool
 }
 
-/// Everything a request handler needs. Translation goes through `gate` and `withTimeout`, speech
-/// and transcription through their own gates, so a long synthesis never holds a translation back.
+/// Everything a request handler needs. Translation goes through `gate` and `withTimeout`, speech,
+/// transcription and generation through their own gates, so a long synthesis never holds a translation back.
 /// The language catalog does not: it only queries `LanguageAvailability` (no sessions), and
 /// its ~16 s start-up warm-up must not hold the first translation behind it.
 final class ServerContext: Sendable {
@@ -67,14 +70,18 @@ final class ServerContext: Sendable {
     let speechGate = SerialGate()
     let transcription: TranscriptionService
     let transcriptionGate = SerialGate()
+    let generation: any GenerationEngine
+    let generationGate = SerialGate()
     let catalog: LanguageCatalog
     let settings: ServerSettings
     let healthBody: String
 
-    init(engine: any TranslationEngine, speech: SpeechService, transcription: TranscriptionService, settings: ServerSettings) {
+    init(engine: any TranslationEngine, speech: SpeechService, transcription: TranscriptionService,
+         generation: any GenerationEngine, settings: ServerSettings) {
         self.engine = engine
         self.speech = speech
         self.transcription = transcription
+        self.generation = generation
         self.settings = settings
         self.catalog = LanguageCatalog(validate: { (s: StrategyOption?) throws(EngineError) in try engine.validateStrategy(s) }) { strategy, from in
             try await engine.languages(strategy: strategy, from: from)
@@ -101,6 +108,15 @@ final class ServerContext: Sendable {
         let gate = self.speechGate
         return try await withTimeout(seconds: settings.engineTimeout) {
             try await gate.run { try await operation(speech) }
+        }
+    }
+
+    /// Serialized, time-bounded generation call on its own queue, bounded by `generateTimeout`.
+    func generationCall<T: Sendable>(_ operation: @escaping @Sendable (any GenerationEngine) async throws -> T) async throws(EngineError) -> T {
+        let generation = self.generation
+        let gate = self.generationGate
+        return try await withTimeout(seconds: settings.generateTimeout) {
+            try await gate.run { try await operation(generation) }
         }
     }
 
@@ -151,9 +167,10 @@ extension HTTPServer {
     }
 
     static func run(settings: ServerSettings, engine: any TranslationEngine, speech: SpeechService,
-                    transcription: TranscriptionService) async -> Int32 {
+                    transcription: TranscriptionService, generation: any GenerationEngine) async -> Int32 {
         signal(SIGPIPE, SIG_IGN)
-        let context = ServerContext(engine: engine, speech: speech, transcription: transcription, settings: settings)
+        let context = ServerContext(engine: engine, speech: speech, transcription: transcription,
+                                    generation: generation, settings: settings)
 
         func alreadyRunningOrFail(_ reason: String) -> Int32 {
             let clientHost = Config(host: settings.host, port: settings.port).clientHost
@@ -310,6 +327,7 @@ extension HTTPServer {
     private static let allowedMethod: [String: String] = [
         "/health": "GET", "/translate": "POST", "/detect": "POST", "/languages": "GET",
         "/v1/audio/speech": "POST", "/voices": "GET", "/v1/audio/transcriptions": "POST",
+        "/v1/chat/completions": "POST", "/v1/models": "GET",
     ]
     static let transcriptionPath = "/v1/audio/transcriptions"
 
@@ -345,7 +363,15 @@ extension HTTPServer {
                 case .json: return HTTPResult(status: 200, body: Wire.jsonBody(Wire.transcription(text: text)))
                 case .text: return HTTPResult(status: 200, contentType: request.format.contentType, data: Data(text.utf8))
                 }
-            case ("/health", _), ("/translate", _), ("/detect", _), ("/languages", _), ("/v1/audio/speech", _), ("/voices", _), (transcriptionPath, _):
+            case ("/v1/chat/completions", "POST"):
+                let request = try Wire.decodeChat(body: req.body, contentType: contentType)
+                let content = try await context.generationCall { engine in try await engine.generate(request) }
+                let value = Wire.chatCompletion(content: content, id: Wire.newChatCompletionID(), created: Int(Date().timeIntervalSince1970))
+                return HTTPResult(status: 200, body: Wire.jsonBody(value))
+            case ("/v1/models", "GET"):
+                return HTTPResult(status: 200, body: Wire.jsonBody(Wire.models))
+            case ("/health", _), ("/translate", _), ("/detect", _), ("/languages", _), ("/v1/audio/speech", _), ("/voices", _), (transcriptionPath, _),
+                 ("/v1/chat/completions", _), ("/v1/models", _):
                 let allowed = allowedMethod[path] ?? "GET"
                 return errorResult(LangError(.methodNotAllowed, "method \(req.method) not allowed for \(path)",
                                              fix: "use \(allowed) \(path)", field: "method", received: req.method))
@@ -498,6 +524,7 @@ extension HTTPServer {
         case 413: return "Content Too Large"
         case 422: return "Unprocessable Content"
         case 500: return "Internal Server Error"
+        case 503: return "Service Unavailable"
         case 504: return "Gateway Timeout"
         default: return "Status \(status)"
         }

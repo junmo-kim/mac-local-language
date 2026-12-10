@@ -569,14 +569,16 @@ enum DoctorCommand {
 enum ServeCommand {
     static let help = """
     maclang serve [--host H] [--port N] [--max-body-kib K] [--max-audio-mib M] [--engine-timeout SEC]
-                  [--transcribe-timeout SEC]
+                  [--generate-timeout SEC] [--transcribe-timeout SEC]
 
     Run the HTTP server: LibreTranslate-compatible translation (POST /translate, POST /detect,
-    GET /languages), OpenAI-compatible speech (POST /v1/audio/speech, GET /voices) and transcription
-    (POST /v1/audio/transcriptions), and GET /health.
+    GET /languages), OpenAI-compatible speech (POST /v1/audio/speech, GET /voices), transcription
+    (POST /v1/audio/transcriptions) and chat completions (POST /v1/chat/completions, GET /v1/models),
+    and GET /health.
     Host and port default to <home>/config.json (127.0.0.1:9091). --max-body-kib
-    defaults to 1024 (all paths but transcription), --max-audio-mib to 25 (transcription uploads)
-    --engine-timeout to 30 and --transcribe-timeout to 600 (long recordings). The real engine needs a GUI login session; the
+    defaults to 1024 (all paths but transcription), --max-audio-mib to 25 (transcription uploads),
+    --engine-timeout to 30, --generate-timeout to 120 (the first generation after a cold start
+    loads the model and can take about 45 seconds) and --transcribe-timeout to 600 (long recordings). The real engine needs a GUI login session; the
     command refuses to start (exit 75) without one.
     """
 
@@ -588,6 +590,7 @@ enum ServeCommand {
         let maxBodyKiB = try optInt(args, "max-body-kib") ?? 1024
         let maxAudioMiB = try optInt(args, "max-audio-mib") ?? 25
         let engineTimeout = try optDouble(args, "engine-timeout") ?? 30
+        let generateTimeout = try optDouble(args, "generate-timeout") ?? 120
         let transcribeTimeout = try optDouble(args, "transcribe-timeout") ?? TranscriptionTimeout.defaultSeconds
         if let p = portFlag, !(1...65535).contains(p) { throw CLIError("invalid --port: \(p) (expected 1-65535)", fix: "use a port from 1 to 65535, e.g. `--port 9091`", field: "--port", received: "\(p)") }
         guard maxBodyKiB > 0 else { throw CLIError("invalid --max-body-kib: \(maxBodyKiB) (expected a positive integer)", fix: "use a positive number of KiB, e.g. `--max-body-kib 1024`", field: "--max-body-kib", received: "\(maxBodyKiB)") }
@@ -608,7 +611,7 @@ enum ServeCommand {
 
         let settings = ServerSettings(
             host: hostFlag ?? config.host, port: portFlag ?? config.port,
-            maxBodyBytes: maxBodyKiB * 1024, maxAudioBytes: maxAudioMiB * 1024 * 1024, engineTimeout: engineTimeout, transcribeTimeout: transcribeTimeout,
+            maxBodyBytes: maxBodyKiB * 1024, maxAudioBytes: maxAudioMiB * 1024 * 1024, engineTimeout: engineTimeout, generateTimeout: generateTimeout, transcribeTimeout: transcribeTimeout,
             engineName: engineKind == .mock ? "mock" : "apple-translation",
             session: session.name, label: paths.label,
             supervised: environment["XPC_SERVICE_NAME"] == paths.label)
@@ -617,6 +620,7 @@ enum ServeCommand {
         let transcription = TranscriptionService(engine: EngineFactory.makeTranscription(env: environment))
         // An upload is unlinked as soon as it is decoded, but a crash or kill in between can leave one behind.
         TranscriptionService.removeStaleUploads()
-        return await HTTPServer.run(settings: settings, engine: engine, speech: speech, transcription: transcription)
+        let generation = EngineFactory.makeGeneration(env: environment)
+        return await HTTPServer.run(settings: settings, engine: engine, speech: speech, transcription: transcription, generation: generation)
     }
 }
