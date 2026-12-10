@@ -12,6 +12,8 @@ public enum ErrorCode: String, Sendable, CaseIterable {
     case timeout = "timeout"
     case unsupportedVoice = "unsupported_voice"
     case noAudio = "no_audio"
+    case contentBlocked = "content_blocked"
+    case modelUnavailable = "model_unavailable"
     /// CLI only (no HTTP status).
     case sessionUnavailable = "session_unavailable"
     /// CLI only (no HTTP status).
@@ -22,7 +24,8 @@ public enum ErrorCode: String, Sendable, CaseIterable {
         switch self {
         case .invalidRequest, .unsupportedLanguage, .notInstalled, .unableToDetect, .unsupportedVoice: return 400
         case .payloadTooLarge: return 413
-        case .noAudio: return 422
+        case .noAudio, .contentBlocked: return 422
+        case .modelUnavailable: return 503
         case .notFound: return 404
         case .methodNotAllowed: return 405
         case .timeout: return 504
@@ -35,8 +38,8 @@ public enum ErrorCode: String, Sendable, CaseIterable {
         switch self {
         case .invalidRequest, .payloadTooLarge, .notFound, .methodNotAllowed: return .usage
         case .unsupportedLanguage, .notInstalled, .unsupportedVoice: return .unavailable
-        case .unableToDetect, .noAudio: return .dataError
-        case .timeout, .sessionUnavailable: return .tempFail
+        case .unableToDetect, .noAudio, .contentBlocked: return .dataError
+        case .timeout, .sessionUnavailable, .modelUnavailable: return .tempFail
         case .invalidConfig: return .config
         case .internalError: return .runtimeError
         }
@@ -65,13 +68,17 @@ extension ErrorCode {
         case .payloadTooLarge:
             return "split the text into smaller requests, or start the server with a larger `serve --max-body-kib`"
         case .notFound:
-            return "use GET /health, POST /translate, POST /detect, GET /languages, POST /v1/audio/speech, POST /v1/audio/transcriptions or GET /voices"
+            return "use GET /health, POST /translate, POST /detect, GET /languages, POST /v1/audio/speech, POST /v1/audio/transcriptions, GET /voices, POST /v1/chat/completions or GET /v1/models"
         case .methodNotAllowed:
-            return "use the method listed for this path: GET /health, POST /translate, POST /detect, GET /languages, POST /v1/audio/speech, POST /v1/audio/transcriptions, GET /voices"
+            return "use the method listed for this path: GET /health, POST /translate, POST /detect, GET /languages, POST /v1/audio/speech, POST /v1/audio/transcriptions, GET /voices, POST /v1/chat/completions, GET /v1/models"
         case .unsupportedVoice:
             return "list voices with `maclang voices --language <code>` (HTTP: GET /voices?language=<code>) and pass an id or name, or omit voice for the best voice of the text's language"
         case .noAudio:
             return "the voice produced no audio for this text; send text with speakable words (not only punctuation or symbols) or pick another voice (`maclang voices`); if every request fails, run `maclang doctor` and check the server log"
+        case .contentBlocked:
+            return "rephrase the prompt; Apple's on-device safety guardrails blocked this request or its response"
+        case .modelUnavailable:
+            return "if this Mac is locked, unlock it and retry; make sure Apple Intelligence is on (System Settings > Apple Intelligence & Siri); run `maclang doctor`"
         case .timeout:
             return "retry; for long texts raise `--timeout` (CLI) or `serve --engine-timeout`; check `maclang service status`"
         case .sessionUnavailable:

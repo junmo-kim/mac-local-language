@@ -16,6 +16,8 @@ struct ErrorCodeTests {
             (.timeout, "timeout", 504, 75),
             (.unsupportedVoice, "unsupported_voice", 400, 69),
             (.noAudio, "no_audio", 422, 65),
+            (.contentBlocked, "content_blocked", 422, 65),
+            (.modelUnavailable, "model_unavailable", 503, 75),
             (.sessionUnavailable, "session_unavailable", nil, 75),
             (.invalidConfig, "invalid_config", nil, 78),
             (.internalError, "internal", 500, 1),

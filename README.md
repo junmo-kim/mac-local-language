@@ -127,7 +127,7 @@ Errors are `{"error":"…","code":"…","fix":"…"}`, plus `"field"` and `"rece
 | `payload_too_large` | 413 | 64 | split the text into smaller requests, or start the server with a larger `serve --max-body-kib` (audio uploads: `--max-audio-mib`) |
 | `unsupported_voice` | 400 | 69 | list voices with `maclang voices --language <code>` (HTTP: `GET /voices?language=<code>`) and pass an id or name, or omit voice for the best voice of the text's language |
 | `no_audio` | 422 | 65 | (speech) the voice produced no audio for this text; send text with speakable words (not only punctuation or symbols) or pick another voice (`maclang voices`); if every request fails, run `maclang doctor` and check the server log |
-| `not_found` | 404 | 64 | use `GET /health`, `POST /translate`, `POST /detect`, `GET /languages`, `POST /v1/audio/speech`, `POST /v1/audio/transcriptions` or `GET /voices` |
+| `not_found` | 404 | 64 | use `GET /health`, `POST /translate`, `POST /detect`, `GET /languages`, `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`, `GET /voices`, `POST /v1/chat/completions` or `GET /v1/models` |
 | `method_not_allowed` | 405 | 64 | use the method listed for this path |
 | `timeout` | 504 | 75 | retry; for long texts raise `--timeout` (CLI) or `serve --engine-timeout` (transcription: `serve --transcribe-timeout`); check `maclang service status` |
 | `session_unavailable` | CLI only | 75 | log in to this Mac's desktop (a locked screen is fine), then retry; check `maclang doctor` and the server log |
