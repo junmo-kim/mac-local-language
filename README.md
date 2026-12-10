@@ -1,10 +1,11 @@
 # maclang
 
-On-device translation, language detection and speech synthesis for macOS, as a single Swift command-line tool.
+On-device translation, language detection, speech synthesis and speech recognition for macOS, as a single Swift command-line tool.
 
 - Translates with Apple's Translation framework. Text never leaves the Mac.
 - Detects languages with NaturalLanguage, in any session.
 - Speaks text with the system's voices (AVSpeechSynthesizer) and answers OpenAI-style `/v1/audio/speech` requests, so a voice assistant can use it as its TTS server.
+- Transcribes audio files with SpeechAnalyzer and answers OpenAI-style `/v1/audio/transcriptions` requests (multipart or raw audio), so scripts and voice assistants get speech-to-text without a cloud service.
 - Serves a LibreTranslate-compatible HTTP API on localhost for other tools and scripts.
 
 No third-party dependencies. Requires macOS 26 or later on Apple silicon.
@@ -27,12 +28,16 @@ maclang languages --from en --format json
 maclang speak "안녕하세요. 음성 합성 시험입니다." --out hello.wav
 echo "Good morning" | maclang speak --speed 1.2 --out morning.wav && afplay morning.wav
 maclang voices --language ko
+maclang transcribe meeting.m4a --language ko
+maclang transcribe --list-languages
 maclang doctor
 ```
 
 Common options: `--from LANG|auto` (default `auto`), `--to LANG`, `--strategy high-fidelity|low-latency` (without `--strategy`, maclang always requests high fidelity), `--format text|json|yaml`, `--timeout SEC` (default 60; must be above 0 and at most 86400), `--route auto|local|server`. TEXT is read from stdin when omitted. Language codes are the minimal BCP 47 form (`zh` is Simplified, `zh-TW` is Traditional, `pt-PT`, `en`); `zt` is accepted as an alias for Traditional Chinese.
 
 `speak` options: `--out FILE|-` (required; `-` writes the audio to stdout), `--voice V` (a voice id or name from `maclang voices`; by default the best installed voice for the text's language), `--language L` (pick the voice for this language instead of the detected one), `--speed X` (0.25 to 4.0, default 1.0; the rate saturates at 2.0, so 2.0 to 4.0 sound the same), `--format wav|pcm` (default `wav`), `--timeout SEC` (default 30), `--route auto|local|server`. `wav` is 16-bit mono 24 kHz; `pcm` is the same samples without a header (raw s16le). TEXT is limited to 4096 characters on every route, like the HTTP `input` (longer text is `invalid_request`, exit 64). Text that produces no audio fails with `no_audio` (exit 65) instead of writing an empty file. `voices` lists the installed voices (`--format yaml|json`, always in-process).
+
+`transcribe` options: `FILE` (required; an audio file in WAV, AIFF, CAF, M4A/AAC, MP3 or FLAC, or `-` for the bytes on stdin), `--language L` (a code such as `ko` or `en-US`; optional when only one language is installed or the system language picks one), `--format text|json` (default `text`: the transcript and one newline; `json` prints exactly the HTTP body `{"text":"…"}`), `--timeout SEC` (default 600, because recognizing a long recording takes minutes), `--route auto|local|server`. `maclang transcribe --list-languages [--format yaml|json]` prints `installed` and `supported` recognition languages. Only installed languages work (see Limitations): any other one fails with `not_installed` (exit 69) and names the installed ones. A malformed code such as `korean` is `invalid_request` (exit 64) on `language`, with a pointer to `--list-languages`.
 
 Data goes to stdout and errors to stderr as `error: <message> (<code>)`.
 
@@ -52,7 +57,7 @@ When forwarding, the CLI checks `GET /health` on the configured host and port. I
 
 ## HTTP API
 
-`maclang serve [--host H] [--port N] [--max-body-kib K] [--engine-timeout SEC]` listens on `127.0.0.1:9091` by default (see `config.json` below). The real engine refuses to start outside a GUI session (exit 75).
+`maclang serve [--host H] [--port N] [--max-body-kib K] [--max-audio-mib M] [--engine-timeout SEC] [--transcribe-timeout SEC]` listens on `127.0.0.1:9091` by default (see `config.json` below). The real engine refuses to start outside a GUI session (exit 75).
 
 | Request | Notes |
 |---|---|
@@ -61,6 +66,7 @@ When forwarding, the CLI checks `GET /health` on the configured host and port. I
 | `POST /detect` | `q` (string). Answers up to three `{"confidence":0-100,"language":…}` entries, or `unable_to_detect` when nothing can be detected. |
 | `GET /languages` | Optional `?strategy=`. Answers `[{"code","name","targets"}]`, targets limited to installed language packs. |
 | `POST /v1/audio/speech` | OpenAI-compatible speech. See below. |
+| `POST /v1/audio/transcriptions` | OpenAI-compatible speech recognition. See below. |
 | `GET /voices` | Optional `?language=ko`. Answers `[{"id","name","language","quality"}]`, sorted by language, then quality (premium, enhanced, default), then id. |
 
 ### Speech
@@ -88,7 +94,27 @@ curl -s http://127.0.0.1:9091/v1/audio/speech \
 
 Speech runs on its own queue, so a long synthesis does not hold translations back. Server logs show only the request line.
 
-The API accepts JSON and `application/x-www-form-urlencoded` bodies with a `Content-Length` (no multipart, no chunked uploads), sends no CORS headers, and is meant for local clients; it has no authentication, so keep it bound to loopback unless you know what you are doing.
+### Transcription
+
+`POST /v1/audio/transcriptions` takes the upload of OpenAI's [create transcription](https://platform.openai.com/docs/api-reference/audio/createTranscription) endpoint, as `multipart/form-data`:
+
+| part | rule |
+|---|---|
+| `file` | required; the audio (WAV, AIFF, CAF, M4A/AAC, MP3 or FLAC; file name and part type do not matter) |
+| `language` | optional; `ko`, `en-US`, … Resolved to an installed recognition language. Omit it only if one language is installed (or the system language is one of several) |
+| `response_format` | `json` (default, `{"text":"…"}`) or `text` (`text/plain`, the transcript without a trailing newline); `verbose_json`, `srt` and `vtt` are rejected with `invalid_request` |
+| `model`, `prompt`, `temperature`, `timestamp_granularities[]` | accepted and ignored |
+
+As a maclang extension the body may also be the raw audio (`Content-Type: audio/*` or `application/octet-stream`), with the options in the query string (`?language=ko&response_format=text`). Any other `Content-Type` is `invalid_request` on `Content-Type`. A silent recording is a normal `200` with `{"text":""}`; a file with no audio frames is `422 no_audio`; undecodable bytes are `invalid_request` on `file`. Uploads are limited to 25 MiB (`serve --max-audio-mib`; only `POST` on this path gets it, every other path and method keeps `--max-body-kib`), run on their own queue under `serve --transcribe-timeout` (default 600 s; a timeout names it in the `fix`), and are kept only in a private temporary file (directory 0700, file 0600) that is unlinked as soon as the decoder has opened it, so a timeout, a signal or an exit cannot leave the audio behind (`serve` also removes `maclang-*` directories older than 10 minutes from the temp directory at start, in case a crash interrupted one). Over the size limit, split the recording or raise `--max-audio-mib`. Server logs show only the request line.
+
+```sh
+curl -s http://127.0.0.1:9091/v1/audio/transcriptions -F file=@speech.wav -F model=whisper-1 -F language=ko
+# {"text":"오늘 저녁 7시에 거실 불을 켜 드릴게요."}
+curl -s 'http://127.0.0.1:9091/v1/audio/transcriptions?language=ko&response_format=text' \
+  -H 'Content-Type: audio/wav' --data-binary @speech.wav
+```
+
+The API accepts JSON and `application/x-www-form-urlencoded` bodies with a `Content-Length` (multipart only on `/v1/audio/transcriptions`, no chunked uploads), sends no CORS headers, and is meant for local clients; it has no authentication, so keep it bound to loopback unless you know what you are doing.
 
 Errors are `{"error":"…","code":"…","fix":"…"}`, plus `"field"` and `"received"` (an echo of the offending input) when they apply, always in that key order. `error` is the human message (kept for LibreTranslate compatibility), `fix` is the next action to take. The CLI prints `error: <message> (<code>)` on stderr, followed by `fix:` (and `field:` / `received:`) lines; when it forwarded the request, those come from the server's answer. The table lists each code's default fix; many errors carry a more specific one.
 
@@ -96,14 +122,14 @@ Errors are `{"error":"…","code":"…","fix":"…"}`, plus `"field"` and `"rece
 |---|---|---|---|
 | `invalid_request` | 400 | 64 | see `maclang <command> --help`; HTTP API: `POST /translate {"q":"Hello","source":"auto","target":"ko"}` |
 | `unsupported_language` | 400 | 69 | list installed pairs with `maclang languages --from <source>` (HTTP: `GET /languages`) and use one of the listed codes |
-| `not_installed` | 400 | 69 | install the pair in System Settings > General > Language & Region > Translation Languages, or omit `--strategy` (maclang then requests high fidelity) |
+| `not_installed` | 400 | 69 | install the pair in System Settings > General > Language & Region > Translation Languages, or omit `--strategy` (maclang then requests high fidelity). For transcription: pick an installed language (`maclang transcribe --list-languages`); maclang does not download speech models |
 | `unable_to_detect` | 400 | 65 (`detect` only) | pass the language explicitly (`--from <code>`; HTTP: `"source"`) |
-| `payload_too_large` | 413 | 64 | split the text into smaller requests, or start the server with a larger `serve --max-body-kib` |
+| `payload_too_large` | 413 | 64 | split the text into smaller requests, or start the server with a larger `serve --max-body-kib` (audio uploads: `--max-audio-mib`) |
 | `unsupported_voice` | 400 | 69 | list voices with `maclang voices --language <code>` (HTTP: `GET /voices?language=<code>`) and pass an id or name, or omit voice for the best voice of the text's language |
-| `no_audio` | 422 | 65 | the voice produced no audio for this text; send text with speakable words (not only punctuation or symbols) or pick another voice (`maclang voices`); if every request fails, run `maclang doctor` and check the server log |
-| `not_found` | 404 | 64 | use `GET /health`, `POST /translate`, `POST /detect`, `GET /languages`, `POST /v1/audio/speech` or `GET /voices` |
+| `no_audio` | 422 | 65 | (speech) the voice produced no audio for this text; send text with speakable words (not only punctuation or symbols) or pick another voice (`maclang voices`); if every request fails, run `maclang doctor` and check the server log |
+| `not_found` | 404 | 64 | use `GET /health`, `POST /translate`, `POST /detect`, `GET /languages`, `POST /v1/audio/speech`, `POST /v1/audio/transcriptions` or `GET /voices` |
 | `method_not_allowed` | 405 | 64 | use the method listed for this path |
-| `timeout` | 504 | 75 | retry; for long texts raise `--timeout` (CLI) or `serve --engine-timeout`; check `maclang service status` |
+| `timeout` | 504 | 75 | retry; for long texts raise `--timeout` (CLI) or `serve --engine-timeout` (transcription: `serve --transcribe-timeout`); check `maclang service status` |
 | `session_unavailable` | CLI only | 75 | log in to this Mac's desktop (a locked screen is fine), then retry; check `maclang doctor` and the server log |
 | `invalid_config` | CLI only | 78 | fix or delete `config.json` in the maclang home (example: `{"host":"127.0.0.1","port":9091}`) or rerun `maclang service install --port <N>` |
 | `internal` | 500 | 1 | retry; if it persists, check the server log and `maclang doctor` |
@@ -127,6 +153,7 @@ State lives in `~/Library/Application Support/maclang` (`config.json`, `MacLang.
 - Language packs are installed in System Settings > General > Language & Region > Translation Languages. A missing pack is reported as `not_installed`. Without `--strategy`, maclang uses the system's preferred strategy (high fidelity on macOS 27); `low-latency` usually needs its own packs.
 - Output quality is that of Apple's on-device models, which tend to be literal.
 - Speech is `wav` or `pcm` only (24 kHz mono 16-bit); there is no mp3, opus, aac or flac, and no streaming. `speed` maps to the synthesizer's rate (0.5 x speed, capped at the rate's maximum of 1.0), whose tempo is not linear, so it is approximate; because the rate saturates at speed 2.0, speeds from 2.0 to 4.0 sound the same. Voices come from System Settings > Accessibility > Spoken Content > System Voice > Manage Voices; a voice you pick by name that is not installed is `unsupported_voice`. A text longer than a few hundred characters can exceed the default 30 s limit (`serve --engine-timeout`, `speak --timeout`). The API has no authentication, as above.
+- Transcription works only for languages whose speech model is already installed on the Mac (`maclang transcribe --list-languages` shows `installed` and `supported`). maclang never downloads models, and asking for another language fails with `not_installed` instead of the framework's misleading "Audio format is not supported". The answer is plain text only: no timestamps, no `verbose_json`, `srt` or `vtt`, no streaming, and no translation of the result. Like speech, it needs the graphical login session (outside it the CLI forwards to the server), and uploads over 25 MiB are refused.
 - `MACLANG_ENGINE=mock` swaps in a fake engine for tests. It is not for real use.
 
 ## Development

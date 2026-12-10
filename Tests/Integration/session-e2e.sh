@@ -149,7 +149,54 @@ echo "R-4 ok: $(tr '\n' ' ' <"$MACLANG_HOME/err")"
   || fail "R-5 ko missing from en targets"
 echo "R-5 ok"
 
+transcribe_checks() {
+  local tag=$1 start ms out st
+  # R-16: speak a sentence, then recognize it. From a shell outside the GUI session both calls take the
+  # server route, so this proves SpeechAnalyzer works inside the login-session server (B-3).
+  "$bin" speak "오늘 저녁 일곱 시에 거실 불을 켜 드릴게요." --voice yuna --out "$MACLANG_HOME/r16.wav" 2>"$MACLANG_HOME/err" || fail "R-16 ($tag) speak: $(cat "$MACLANG_HOME/err")"
+  start=$(now_ms)
+  set +e; out=$("$bin" transcribe "$MACLANG_HOME/r16.wav" --language ko 2>"$MACLANG_HOME/err"); rc=$?; set -e
+  [[ $rc == 0 ]] || fail "R-16 ($tag) exit $rc: $(cat "$MACLANG_HOME/err")"
+  ms=$(( $(now_ms) - start ))
+  [[ "$out" == *거실* && "$out" == *켜* ]] || fail "R-16 ($tag) transcript lacks 거실/켜: [$out]"
+  (( ms < 10000 )) || fail "R-16 ($tag) took ${ms}ms (>= 10000ms)"
+  echo "R-16 ok ($tag): [$out] in ${ms}ms"
+  r16_ms=$ms
+  # The OpenAI-style upload to the server gives the same words, and the json body is {"text": ...}.
+  st=$(curl -s --max-time 15 -o "$MACLANG_HOME/r16.json" -w '%{http_code}' -F file=@"$MACLANG_HOME/r16.wav" -F model=whisper-1 -F language=ko "$base/v1/audio/transcriptions")
+  expect_eq "R-16 ($tag) multipart status" "$st" 200
+  python3 -I -c 'import json,sys; t=json.load(open(sys.argv[1]))["text"]; sys.exit(0 if "거실" in t and "켜" in t else 1)' "$MACLANG_HOME/r16.json" || fail "R-16 ($tag) multipart text: $(cat "$MACLANG_HOME/r16.json")"
+  # The server unlinks an upload as soon as the decoder has opened it, so a compressed upload proves the real
+  # decoder keeps reading from the open handle (AAC in m4a is decoded lazily, unlike wav).
+  /usr/bin/afconvert -f m4af -d aac "$MACLANG_HOME/r16.wav" "$MACLANG_HOME/r16.m4a" 2>"$MACLANG_HOME/err" || fail "R-16 ($tag) afconvert: $(cat "$MACLANG_HOME/err")"
+  st=$(curl -s --max-time 15 -o "$MACLANG_HOME/r16-m4a.json" -w '%{http_code}' -F file=@"$MACLANG_HOME/r16.m4a" -F model=whisper-1 -F language=ko "$base/v1/audio/transcriptions")
+  expect_eq "R-16 ($tag) m4a multipart status" "$st" 200
+  python3 -I -c 'import json,sys; t=json.load(open(sys.argv[1]))["text"]; sys.exit(0 if "거실" in t and "켜" in t else 1)' "$MACLANG_HOME/r16-m4a.json" || fail "R-16 ($tag) m4a text: $(cat "$MACLANG_HOME/r16-m4a.json")"
+  echo "R-16 ok ($tag): m4a upload (unlinked after open) -> $(cat "$MACLANG_HOME/r16-m4a.json")"
+  "$bin" transcribe --list-languages --format json >"$MACLANG_HOME/r16-langs.json" 2>"$MACLANG_HOME/err" || fail "R-16 ($tag) --list-languages: $(cat "$MACLANG_HOME/err")"
+  grep -q '"ko-KR"' "$MACLANG_HOME/r16-langs.json" || fail "R-16 ($tag) ko-KR is not installed: $(cat "$MACLANG_HOME/r16-langs.json")"
+  # Uploads leave nothing behind in the per-user temp directory the server writes to.
+  local tmpdir; tmpdir=$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)
+  if [[ -n "$tmpdir" && -d "$tmpdir" ]]; then
+    [[ -z "$(find "$tmpdir" -maxdepth 1 -name 'maclang-*' 2>/dev/null)" ]] || fail "R-16 ($tag) uploads left in $tmpdir: $(ls "$tmpdir" | grep '^maclang-')"
+  fi
+
+  # R-17: a language whose model is not installed is not_installed (69) with a pointer, never the framework's
+  # misleading "Audio format is not supported".
+  if grep -q '"ja-JP"' <(python3 -I -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["installed"]))' <"$MACLANG_HOME/r16-langs.json"); then
+    note "R-17 ($tag) skipped: ja-JP is installed on this Mac"
+  else
+    set +e; "$bin" transcribe "$MACLANG_HOME/r16.wav" --language ja >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+    expect_eq "R-17 ($tag) exit" "$rc" 69
+    grep -q '(not_installed)' "$MACLANG_HOME/err" || fail "R-17 ($tag) stderr: $(cat "$MACLANG_HOME/err")"
+    grep -q 'transcribe --list-languages' "$MACLANG_HOME/err" || fail "R-17 ($tag) fix: $(cat "$MACLANG_HOME/err")"
+    grep -qi 'not supported' "$MACLANG_HOME/err" && fail "R-17 ($tag) leaked the framework's misleading text"
+    echo "R-17 ok ($tag)"
+  fi
+}
+
 speech_checks "auto-started server"
+transcribe_checks "auto-started server"
 
 # R-6: strategy (expected: low-latency not installed -> 69 not_installed; record what the OS does)
 set +e; "$bin" translate "hello" --from en --to ko --strategy low-latency >"$MACLANG_HOME/r6.out" 2>"$MACLANG_HOME/err"; rc=$?; set -e
@@ -199,8 +246,9 @@ expect_eq "R-7 session" "$(health_field session)" Aqua
 [[ ! -e "$MACLANG_HOME/bootstrap-request" && ! -e "$MACLANG_HOME/bootstrap-result" ]] || fail "R-7 handshake files left behind"
 echo "R-7 ok (pid $(health_field pid))"
 
-# R-13..R-15 again, now against the server launchd started itself.
+# R-13..R-17 again, now against the server launchd started itself.
 speech_checks "LaunchAgent server"
+transcribe_checks "LaunchAgent server"
 
 # install-validation: an install that fails validation (new port held by another program) changes nothing.
 pid_before=$(health_field pid)
@@ -285,5 +333,5 @@ set +e
 [[ "$(launchctl print "gui/$uid" 2>/dev/null | grep -c 'maclang.e2e')" == 0 ]] || fail "launchd still lists maclang.e2e"
 [[ -z "$(pgrep -f 'maclang.e2e')" ]] || fail "maclang.e2e process still running"
 set -e
-echo "timings: R-1 ${r1_ms}ms, R-2 ${r2_ms}ms, last R-13 ${r13_ms}ms"
+echo "timings: R-1 ${r1_ms}ms, R-2 ${r2_ms}ms, last R-13 ${r13_ms}ms, last R-16 ${r16_ms}ms"
 echo "ok: session e2e"
