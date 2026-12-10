@@ -223,9 +223,105 @@ generate_checks() {
   [[ "$(curl -s --max-time 5 "$base/v1/models")" == '{"object":"list","data":[{"id":"apple-on-device","object":"model","created":0,"owned_by":"apple"}]}' ]] || fail "R-19 ($tag) /v1/models"
 }
 
+# Server-sent events: the data of each event with the milliseconds since reading began (curl -N output on stdin).
+sse_events() {
+  python3 -I -c '
+import json, sys, time
+t0 = time.monotonic(); events = []; lines = []
+for raw in sys.stdin.buffer:
+    line = raw.decode().rstrip("\r\n")
+    if line == "":
+        if lines:
+            events.append({"data": "\n".join(lines), "ms": round((time.monotonic() - t0) * 1000)})
+        lines = []
+    elif line.startswith("data:"):
+        v = line[5:]
+        lines.append(v[1:] if v.startswith(" ") else v)
+print(json.dumps(events, ensure_ascii=False))'
+}
+# Milliseconds between the first and the last byte on stdin, after copying stdin to the file in $1.
+byte_spread() { perl -MTime::HiRes=time -e 'open(my $o, ">", $ARGV[0]) or die; my $first; while (sysread(STDIN, my $b, 4096)) { $first //= time; print $o $b } printf "%d\n", defined $first ? (time-$first)*1000 : -1' "$1"; }
+
+v03_checks() {
+  local tag=$1 st spread rc
+  # R-20: "stream": true through the real model. Deltas must arrive while the model is still writing: at
+  # least three content events, Hangul text, and the first one at least 200 ms before [DONE] (three
+  # sentences take about 1 s from the first snapshot to the last on a Mac mini M4).
+  curl -sN --max-time 120 -D "$MACLANG_HOME/r20.hdr" -H 'Content-Type: application/json' \
+    -d '{"model":"gpt-4o","messages":[{"role":"system","content":"Answer in Korean."},{"role":"user","content":"서울에 대해 세 문장으로 설명해 주세요."}],"stream":true,"temperature":0.2,"max_tokens":300}' \
+    "$base/v1/chat/completions" | sse_events >"$MACLANG_HOME/r20.json"
+  st=$(head -n 1 "$MACLANG_HOME/r20.hdr" | tr -d '\r')
+  [[ "$st" == "HTTP/1.1 200 OK" ]] || fail "R-20 ($tag) status: $st $(cat "$MACLANG_HOME/r20.json")"
+  grep -qi '^content-type: text/event-stream' "$MACLANG_HOME/r20.hdr" || fail "R-20 ($tag) content-type: $(cat "$MACLANG_HOME/r20.hdr")"
+  python3 -I - "$MACLANG_HOME/r20.json" <<'PY' || fail "R-20 ($tag) stream: $(cat "$MACLANG_HOME/r20.json")"
+import json, re, sys
+events = json.load(open(sys.argv[1]))
+assert events and events[-1]["data"] == "[DONE]", "no [DONE]"
+chunks = [(e["ms"], json.loads(e["data"])) for e in events[:-1]]
+content = [(ms, c["choices"][0]["delta"]["content"]) for ms, c in chunks if c["choices"] and c["choices"][0]["delta"].get("content")]
+assert len(content) >= 3, f"only {len(content)} content events"
+text = "".join(t for _, t in content)
+assert re.search("[가-힣]", text), "no Hangul"
+spread = events[-1]["ms"] - content[0][0]
+assert spread >= 200, f"first delta only {spread} ms before [DONE]"
+print(f"R-20 stream: {len(content)} deltas, first {spread} ms before [DONE]: {text[:60]}")
+PY
+  spread=$({ "$bin" generate "부산에 대해 세 문장으로 설명해 주세요." --stream --timeout 120 2>"$MACLANG_HOME/err"; echo $? >"$MACLANG_HOME/rc"; } | byte_spread "$MACLANG_HOME/r20-cli.txt")
+  rc=$(cat "$MACLANG_HOME/rc")
+  [[ $rc == 0 ]] || fail "R-20 ($tag) CLI --stream exit $rc: $(cat "$MACLANG_HOME/err")"
+  has_hangul <"$MACLANG_HOME/r20-cli.txt" || fail "R-20 ($tag) CLI --stream output: $(cat "$MACLANG_HOME/r20-cli.txt")"
+  (( spread >= 200 )) || fail "R-20 ($tag) CLI --stream printed everything at once (${spread}ms between first and last byte)"
+  echo "R-20 ok ($tag): CLI --stream over ${spread}ms"
+
+  # R-21: a json_schema answer parses and has the declared types; the CLI's --schema gives the same shape.
+  st=$(curl -s --max-time 120 -o "$MACLANG_HOME/r21.json" -w '%{http_code}' -H 'Content-Type: application/json' \
+    -d '{"messages":[{"role":"user","content":"What is the capital of South Korea and its population in millions?"}],"response_format":{"type":"json_schema","json_schema":{"name":"capital","strict":true,"schema":{"type":"object","properties":{"city":{"type":"string"},"population_millions":{"type":"number"}},"required":["city","population_millions"],"additionalProperties":false}}}}' \
+    "$base/v1/chat/completions")
+  expect_eq "R-21 ($tag) status" "$st" 200
+  python3 -I -c 'import json,sys; c=json.loads(json.load(open(sys.argv[1]))["choices"][0]["message"]["content"]); ok=isinstance(c["city"], str) and c["city"].strip() and isinstance(c["population_millions"], (int, float)) and not isinstance(c["population_millions"], bool); print("R-21 content:", json.dumps(c, ensure_ascii=False)); sys.exit(0 if ok else 1)' "$MACLANG_HOME/r21.json" \
+    || fail "R-21 ($tag) content: $(cat "$MACLANG_HOME/r21.json")"
+  printf '%s' '{"type":"object","properties":{"city":{"type":"string"},"country":{"type":"string"}},"required":["city","country"]}' >"$MACLANG_HOME/r21.schema.json"
+  "$bin" generate "Name the capital of Japan." --schema "$MACLANG_HOME/r21.schema.json" --timeout 120 >"$MACLANG_HOME/r21-cli.json" 2>"$MACLANG_HOME/err" || fail "R-21 ($tag) CLI --schema: $(cat "$MACLANG_HOME/err")"
+  python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1])); sys.exit(0 if isinstance(c["city"], str) and isinstance(c["country"], str) else 1)' "$MACLANG_HOME/r21-cli.json" \
+    || fail "R-21 ($tag) CLI --schema output: $(cat "$MACLANG_HOME/r21-cli.json")"
+  echo "R-21 ok ($tag): CLI --schema -> $(cat "$MACLANG_HOME/r21-cli.json")"
+
+  # R-22: timestamps from the real recognizer: three spoken sentences give at least two segments whose
+  # starts never go back, whose ends follow their starts and stay within the audio, and whose duration
+  # matches the wav; srt and vtt come out of the same segments.
+  "$bin" speak "오늘 저녁 일곱 시에 거실 불을 켜 드릴게요. 내일 아침 날씨는 맑고 기온은 영하 삼 도입니다. 다른 도움이 필요하면 말씀해 주세요." \
+    --voice yuna --out "$MACLANG_HOME/r22.wav" 2>"$MACLANG_HOME/err" || fail "R-22 ($tag) speak: $(cat "$MACLANG_HOME/err")"
+  "$bin" transcribe "$MACLANG_HOME/r22.wav" --language ko --format verbose_json >"$MACLANG_HOME/r22.json" 2>"$MACLANG_HOME/err" || fail "R-22 ($tag) verbose_json: $(cat "$MACLANG_HOME/err")"
+  python3 -I - "$MACLANG_HOME/r22.json" "$(wav_seconds "$MACLANG_HOME/r22.wav")" <<'PY' || fail "R-22 ($tag) timestamps: $(cat "$MACLANG_HOME/r22.json")"
+import json, sys
+d = json.load(open(sys.argv[1])); wav = float(sys.argv[2]); seg = d["segments"]
+assert list(d) == ["task", "language", "duration", "text", "segments"], list(d)
+assert d["task"] == "transcribe" and d["language"] == "korean", (d["task"], d["language"])
+assert abs(d["duration"] - wav) < 0.05, f"duration {d['duration']} vs wav {wav}"
+assert len(seg) >= 2, f"{len(seg)} segment(s)"
+assert [s["id"] for s in seg] == list(range(len(seg)))
+for a, b in zip(seg, seg[1:]):
+    assert b["start"] >= a["start"] and b["start"] >= a["end"] - 1e-9, (a, b)
+for s in seg:
+    assert 0 <= s["start"] <= s["end"] <= d["duration"] + 0.001, s
+    assert s["text"].strip(), s
+assert "거실" in d["text"], d["text"]
+print("R-22 segments:", [(s["start"], s["end"], s["text"]) for s in seg])
+PY
+  st=$(curl -s --max-time 30 -o "$MACLANG_HOME/r22.srt" -w '%{http_code}' -F file=@"$MACLANG_HOME/r22.wav" -F model=whisper-1 -F language=ko -F response_format=srt "$base/v1/audio/transcriptions")
+  expect_eq "R-22 ($tag) srt status" "$st" 200
+  python3 -I -c 'import re,sys; t=open(sys.argv[1]).read(); sys.exit(0 if re.match(r"1\n\d\d:\d\d:\d\d,\d{3} --> \d\d:\d\d:\d\d,\d{3}\n.+\n\n2\n", t) else 1)' "$MACLANG_HOME/r22.srt" \
+    || fail "R-22 ($tag) srt: $(head -6 "$MACLANG_HOME/r22.srt")"
+  st=$(curl -s --max-time 30 -o "$MACLANG_HOME/r22.vtt" -w '%{http_code}' -F file=@"$MACLANG_HOME/r22.wav" -F language=ko -F response_format=vtt "$base/v1/audio/transcriptions")
+  expect_eq "R-22 ($tag) vtt status" "$st" 200
+  expect_eq "R-22 ($tag) vtt header" "$(head -n 1 "$MACLANG_HOME/r22.vtt")" WEBVTT
+  echo "R-22 ok ($tag): $(grep -c -- '-->' "$MACLANG_HOME/r22.srt") srt cues"
+}
+
 speech_checks "auto-started server"
 transcribe_checks "auto-started server"
 generate_checks "auto-started server"
+v03_checks "auto-started server"
 
 # R-6: strategy (expected: low-latency not installed -> 69 not_installed; record what the OS does)
 set +e; "$bin" translate "hello" --from en --to ko --strategy low-latency >"$MACLANG_HOME/r6.out" 2>"$MACLANG_HOME/err"; rc=$?; set -e
@@ -275,10 +371,11 @@ expect_eq "R-7 session" "$(health_field session)" Aqua
 [[ ! -e "$MACLANG_HOME/bootstrap-request" && ! -e "$MACLANG_HOME/bootstrap-result" ]] || fail "R-7 handshake files left behind"
 echo "R-7 ok (pid $(health_field pid))"
 
-# R-13..R-19 again, now against the server launchd started itself.
+# R-13..R-22 again, now against the server launchd started itself.
 speech_checks "LaunchAgent server"
 transcribe_checks "LaunchAgent server"
 generate_checks "LaunchAgent server"
+v03_checks "LaunchAgent server"
 
 # install-validation: an install that fails validation (new port held by another program) changes nothing.
 pid_before=$(health_field pid)
