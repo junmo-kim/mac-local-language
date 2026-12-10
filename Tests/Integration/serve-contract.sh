@@ -664,6 +664,49 @@ elapsed=$(( $(now_ms) - start ))
 kill -TERM "$gq_pid"; wait "$gq_pid" 2>/dev/null || true
 unset MACLANG_MOCK_DELAY_MS
 
+# I-SRV-29: the connection watchdog is an idle timeout (reset by every received chunk), not a deadline from
+# accept: a slow but steady upload survives, a silent connection is dropped and logged without request data.
+# MACLANG_IDLE_TIMEOUT_MS (milliseconds) exists for this test; the default is 30000.
+export MACLANG_IDLE_TIMEOUT_MS=500
+start_server "$work/idle.log"
+idle_pid=$started_pid
+unset MACLANG_IDLE_TIMEOUT_MS
+res=$(python3 -I - "$port" <<'PY'
+import socket, sys, time
+port = int(sys.argv[1])
+# 1) a trickle: 1 byte every 70 ms for ~2 s in total (4x the idle timeout) still gets its answer
+body = b'{"q":"Bonjour tout le monde, comment allez-vous aujourd hui"}'
+head = b"POST /detect HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body)
+s = socket.create_connection(("127.0.0.1", port), timeout=10)
+t0 = time.time()
+for i in range(len(head + body)):
+    s.sendall((head + body)[i:i + 1])
+    time.sleep(0.04)
+elapsed = time.time() - t0
+reply = b""
+while True:
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    reply += chunk
+print("trickle", elapsed > 1.5, reply.split(b"\r\n")[0].decode())
+s.close()
+# 2) silence after a partial request line: dropped after ~0.5 s
+s = socket.create_connection(("127.0.0.1", port), timeout=10)
+s.sendall(b"POST /sekrit-path-xyz HTTP/1.1\r\nHost: x\r\n")
+t0 = time.time()
+data = s.recv(65536)
+print("idle", data == b"", 0.3 < time.time() - t0 < 3)
+s.close()
+PY
+)
+expect_eq "I-SRV-29 trickle survives" "$(sed -n 1p <<<"$res")" "trickle True HTTP/1.1 200 OK"
+expect_eq "I-SRV-29 idle connection dropped" "$(sed -n 2p <<<"$res")" "idle True True"
+grep -q -- '? -> dropped (idle)' "$work/idle.log" || fail "I-SRV-29 drop not logged: $(cat "$work/idle.log")"
+if grep -q 'sekrit-path-xyz' "$work/idle.log"; then fail "I-SRV-29 log leaked request data"; fi
+expect_eq "I-SRV-29 one drop logged" "$(grep -c 'dropped (idle)' "$work/idle.log")" 1
+kill -TERM "$idle_pid"; wait "$idle_pid" 2>/dev/null || true
+
 # I-SRV-10: another program holds the port -> exit 1
 holder_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 python3 -I "$holder_dir/port-holder.py" $port "$work/holder.err" &

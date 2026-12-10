@@ -47,6 +47,8 @@ struct ServerSettings: Sendable {
     /// Body cap of `POST /v1/audio/transcriptions` only (audio is far larger than text).
     let maxAudioBytes: Int
     let engineTimeout: Double
+    /// A connection that sends nothing for this long is dropped (milliseconds; 30000 unless a test sets it).
+    let idleTimeoutMs: Int
     /// Bound of one chat completion (queue wait plus the call). Separate from `engineTimeout` because the
     /// first call after a cold start loads the model, which takes around 45 seconds.
     let generateTimeout: Double
@@ -278,6 +280,46 @@ extension HTTPServer {
         fix: "send the body with a Content-Length header (e.g. curl --data-binary) instead of Transfer-Encoding: chunked",
         field: "Content-Length")
 
+    /// Drops a connection that stops sending: every received chunk pushes the deadline back.
+    private final class IdleWatchdog: Sendable {
+        private struct State { var generation = 0; var fired = false; var stopped = false }
+        private let state = OSAllocatedUnfairLock(initialState: State())
+        private let conn: NWConnection
+        private let interval: DispatchTimeInterval
+
+        init(conn: NWConnection, milliseconds: Int) {
+            self.conn = conn
+            self.interval = .milliseconds(milliseconds)
+        }
+
+        /// Push the deadline back by one interval; an earlier timer then finds a newer generation and does nothing.
+        func reset() {
+            let generation: Int? = state.withLock { s in
+                guard !s.stopped else { return nil }
+                s.generation += 1
+                return s.generation
+            }
+            guard let generation else { return }
+            DispatchQueue.global().asyncAfter(deadline: .now() + interval) { [self] in fire(generation) }
+        }
+
+        private func fire(_ generation: Int) {
+            let drop = state.withLock { s -> Bool in
+                guard !s.stopped, s.generation == generation else { return false }
+                s.fired = true
+                return true
+            }
+            if drop { conn.cancel() }
+        }
+
+        /// The request is complete (or the connection is done): no more dropping.
+        func stop() {
+            state.withLock { $0.stopped = true }
+        }
+
+        var didFire: Bool { state.withLock { $0.fired } }
+    }
+
     private enum Received {
         case request(HTTPRequest)
         case reject(LangError)
@@ -286,20 +328,22 @@ extension HTTPServer {
 
     private static func handle(_ conn: NWConnection, context: ServerContext) async {
         conn.start(queue: .global(qos: .userInitiated))
-        // Drop connections that never finish sending a request.
-        let watchdog = DispatchWorkItem { conn.cancel() }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 30, execute: watchdog)
-        defer { watchdog.cancel(); conn.cancel() }
+        // Drop connections that stop sending before the request is complete.
+        let watchdog = IdleWatchdog(conn: conn, milliseconds: context.settings.idleTimeoutMs)
+        watchdog.reset()
+        defer { watchdog.stop(); conn.cancel() }
 
         let result: HTTPResult
         var logLine = "?"
-        switch await receiveHTTPRequest(conn, settings: context.settings) {
+        switch await receiveHTTPRequest(conn, settings: context.settings, onChunk: { watchdog.reset() }) {
         case .none:
+            // Only the fact is logged, never what the client had sent so far.
+            if watchdog.didFire { log("? -> dropped (idle)") }
             return
         case .reject(let error):
             result = errorResult(error)
         case .request(let req):
-            watchdog.cancel()
+            watchdog.stop()
             let path = req.path.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? req.path
             logLine = "\(req.method) \(path)"
             result = await route(req, path: path, context: context)
@@ -435,7 +479,7 @@ extension HTTPServer {
 
     /// Accumulate raw bytes until the headers plus `Content-Length` body bytes have arrived.
     /// A declared body above the cap is rejected from the headers alone.
-    private static func receiveHTTPRequest(_ conn: NWConnection, settings: ServerSettings) async -> Received {
+    private static func receiveHTTPRequest(_ conn: NWConnection, settings: ServerSettings, onChunk: @Sendable () -> Void) async -> Received {
         let sep = Data("\r\n\r\n".utf8)
         let headerCap = 65_536
         var buf = Data()
@@ -444,6 +488,7 @@ extension HTTPServer {
 
         while true {
             guard let chunk = await receiveChunk(conn) else { return .none }
+            onChunk()
             buf.append(chunk)
 
             if bodyStart == nil {

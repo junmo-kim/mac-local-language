@@ -673,6 +673,8 @@ enum ServeCommand {
         let maxAudioMiB = try optInt(args, "max-audio-mib") ?? 25
         let engineTimeout = try optDouble(args, "engine-timeout") ?? 30
         let generateTimeout = try optDouble(args, "generate-timeout") ?? 120
+        // Test-only knob: the production idle timeout is 30 s.
+        let idleTimeoutMs = environment["MACLANG_IDLE_TIMEOUT_MS"].flatMap { Int($0) }.flatMap { $0 > 0 ? $0 : nil } ?? 30_000
         let transcribeTimeout = try optDouble(args, "transcribe-timeout") ?? TranscriptionTimeout.defaultSeconds
         if let p = portFlag, !(1...65535).contains(p) { throw CLIError("invalid --port: \(p) (expected 1-65535)", fix: "use a port from 1 to 65535, e.g. `--port 9091`", field: "--port", received: "\(p)") }
         guard maxBodyKiB > 0 else { throw CLIError("invalid --max-body-kib: \(maxBodyKiB) (expected a positive integer)", fix: "use a positive number of KiB, e.g. `--max-body-kib 1024`", field: "--max-body-kib", received: "\(maxBodyKiB)") }
@@ -693,7 +695,7 @@ enum ServeCommand {
 
         let settings = ServerSettings(
             host: hostFlag ?? config.host, port: portFlag ?? config.port,
-            maxBodyBytes: maxBodyKiB * 1024, maxAudioBytes: maxAudioMiB * 1024 * 1024, engineTimeout: engineTimeout, generateTimeout: generateTimeout, transcribeTimeout: transcribeTimeout,
+            maxBodyBytes: maxBodyKiB * 1024, maxAudioBytes: maxAudioMiB * 1024 * 1024, engineTimeout: engineTimeout, idleTimeoutMs: idleTimeoutMs, generateTimeout: generateTimeout, transcribeTimeout: transcribeTimeout,
             engineName: engineKind == .mock ? "mock" : "apple-translation",
             session: session.name, label: paths.label,
             supervised: environment["XPC_SERVICE_NAME"] == paths.label)
