@@ -619,13 +619,15 @@ enum DoctorCommand {
 
 enum GenerateCommand {
     static let help = """
-    maclang generate [PROMPT] [--instructions TEXT] [--temperature T] [--max-tokens N] [--stream]
-                     [--format text|json] [--timeout SEC] [--route auto|local|server]
+    maclang generate [PROMPT] [--instructions TEXT] [--temperature T] [--max-tokens N] [--schema FILE]
+                     [--stream] [--format text|json] [--timeout SEC] [--route auto|local|server]
 
     Generate text from PROMPT (or stdin when PROMPT is omitted) with the on-device language model.
     --instructions sets system-level directions, --temperature takes 0 to 2, --max-tokens 1 to 8192
-    (the context holds prompt plus response). --stream prints the text piece by piece as the model
-    produces it (text only, not with --format json). --format json prints an OpenAI chat completion,
+    (the context holds prompt plus response). --schema answers with JSON that follows the JSON Schema
+    in FILE (types object, string, integer, number, boolean, array; properties, required, items, string
+    enum, local $ref). --stream prints the text piece by piece as the model produces it (text only, not
+    with --format json; a --schema answer arrives in one piece). --format json prints an OpenAI chat completion,
     like the HTTP endpoint (token counts in usage are always 0). --timeout defaults to 120: the first
     call after a cold start loads the model and can take about 45 seconds.
     Outside a GUI login session the request is forwarded to the login-session server (--route).
@@ -644,6 +646,7 @@ enum GenerateCommand {
         let instructions = try optString(args, "instructions")
         let temperature = try temperatureOption(args)
         let maxTokens = try maxTokensOption(args)
+        let schema = try schemaOption(args)
         let timeout = try optDouble(args, "timeout") ?? 120
         let route = try resolveRoute(args)
         let prompt = try readText(args, examples: .generate)
@@ -651,8 +654,9 @@ enum GenerateCommand {
         var messages: [ChatMessage] = []
         if let instructions { messages.append(ChatMessage(role: .system, content: instructions)) }
         messages.append(ChatMessage(role: .user, content: prompt))
-        let request = ChatRequest(messages: messages, temperature: temperature, maxTokens: maxTokens, stream: stream)
-        if stream { return try await streamGenerate(request, route: route, timeout: timeout) }
+        let request = ChatRequest(messages: messages, temperature: temperature, maxTokens: maxTokens, stream: stream,
+                                  format: schema.map { .jsonSchema($0.node) } ?? .text)
+        if stream { return try await streamGenerate(request, schema: schema?.raw, route: route, timeout: timeout) }
 
         let content: String
         var serverBody: Data?
@@ -661,7 +665,7 @@ enum GenerateCommand {
             do { content = try await withTimeout(seconds: timeout) { try await engine.generate(request) } }
             catch { throw CLIError(error) }
         } else {
-            let body = try JSONSerialization.data(withJSONObject: payload(request))
+            let body = try JSONSerialization.data(withJSONObject: payload(request, schema: schema?.raw))
             let response = try Forward.call(method: "POST", path: "/v1/chat/completions", body: body, timeout: timeout)
             do { content = try Wire.decodeChatResponse(response.body) } catch { throw CLIError(error) }
             serverBody = response.body
@@ -683,7 +687,7 @@ enum GenerateCommand {
 
     /// `--stream`: every piece goes to stdout as soon as it arrives, then one newline. A failure after
     /// some output still ends the line before the error is reported.
-    private static func streamGenerate(_ request: ChatRequest, route: Route, timeout: Double) async throws -> Int32 {
+    private static func streamGenerate(_ request: ChatRequest, schema: Any?, route: Route, timeout: Double) async throws -> Int32 {
         let printed = Printed()
         do {
             if route == .local {
@@ -694,7 +698,7 @@ enum GenerateCommand {
                     }
                 } catch { throw CLIError(error) }
             } else {
-                let body = try JSONSerialization.data(withJSONObject: payload(request))
+                let body = try JSONSerialization.data(withJSONObject: payload(request, schema: schema))
                 try Forward.streamChat(body: body, timeout: timeout) { piece in printed.emit(piece) }
             }
         } catch {
@@ -705,13 +709,31 @@ enum GenerateCommand {
         return 0
     }
 
-    /// The JSON body the server route sends.
-    private static func payload(_ request: ChatRequest) -> [String: Any] {
+    /// The JSON body the server route sends; `schema` is the `--schema` file's JSON as read.
+    private static func payload(_ request: ChatRequest, schema: Any?) -> [String: Any] {
         var payload: [String: Any] = ["messages": request.messages.map { ["role": $0.role.rawValue, "content": $0.content] }]
         if let temperature = request.temperature { payload["temperature"] = temperature }
         if let maxTokens = request.maxTokens { payload["max_tokens"] = maxTokens }
         if request.stream { payload["stream"] = true }
+        if let schema { payload["response_format"] = ["type": "json_schema", "json_schema": ["name": "response", "schema": schema]] }
         return payload
+    }
+
+    /// `--schema FILE`: a JSON Schema from the supported subset, validated here so both routes fail the same
+    /// way (the field names the schema path, as the server would) before anything is sent.
+    private static func schemaOption(_ args: ParsedArgs) throws -> (raw: Any, node: JSONSchemaNode)? {
+        if args.flag("schema") { throw CLIError("--schema requires a file", fix: "pass a JSON Schema file, e.g. `--schema answer.schema.json`", field: "--schema") }
+        guard let path = args.option("schema") else { return nil }
+        guard let bytes = FileManager.default.contents(atPath: path) else {
+            throw CLIError("cannot read the schema file", fix: "pass the path of a readable JSON Schema file, e.g. `--schema answer.schema.json`",
+                           field: "--schema", received: path)
+        }
+        guard let raw = try? JSONSerialization.jsonObject(with: bytes, options: [.fragmentsAllowed]) else {
+            throw CLIError("the schema file is not JSON", fix: "put one JSON Schema object in the file, e.g. {\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\"}},\"required\":[\"answer\"]}",
+                           field: "--schema", received: path)
+        }
+        do { return (raw, try JSONSchemaSubset.parse(raw, name: "response")) }
+        catch { throw CLIError(error) }
     }
 
     /// Whether anything reached stdout yet (written from the engine's task).

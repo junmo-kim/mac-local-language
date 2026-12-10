@@ -16,7 +16,7 @@ func printUsage() {
       voices [--language L] [--format yaml|json]
       transcribe FILE|- [--language L] [--format text|json] [--timeout SEC] [--route auto|local|server]
       transcribe --list-languages [--format yaml|json]
-      generate [PROMPT] [--instructions TEXT] [--temperature T] [--max-tokens N] [--stream] [--format text|json] [--timeout SEC] [--route auto|local|server]
+      generate [PROMPT] [--instructions TEXT] [--temperature T] [--max-tokens N] [--schema FILE] [--stream] [--format text|json] [--timeout SEC] [--route auto|local|server]
       doctor [--format yaml|json]
       service install [--host H] [--port N] | uninstall | start | stop | status [--format yaml|json]
       serve [--host H] [--port N] [--max-body-kib K] [--max-audio-mib M] [--engine-timeout SEC] [--generate-timeout SEC]

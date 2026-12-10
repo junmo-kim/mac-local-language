@@ -76,7 +76,8 @@ struct ChatTests {
         let n = decodeError("{\(base),\"n\":2}")
         #expect(n?.field == "n")
         #expect(n?.received == "2")
-        #expect(decodeError("{\(base),\"response_format\":{\"type\":\"json_object\"}}")?.field == "response_format")
+        // v0.3 accepts json_schema (U-GEN-9); json_object is still refused, now on the type field.
+        #expect(decodeError("{\(base),\"response_format\":{\"type\":\"json_object\"}}")?.field == "response_format.type")
         #expect(decodeError("{\(base),\"response_format\":\"text\"}")?.field == "response_format")
         let tools = decodeError("{\(base),\"tools\":[]}")
         #expect(tools?.field == "tools")

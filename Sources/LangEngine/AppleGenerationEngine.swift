@@ -11,11 +11,23 @@ public struct AppleGenerationEngine: GenerationEngine {
     public init() {}
 
     public func generate(instructions: String?, prompt: String, temperature: Double?, maxTokens: Int?,
-                         onDelta: GenerationDeltaSink?) async throws(EngineError) -> String {
+                         format: ChatResponseFormat, onDelta: GenerationDeltaSink?) async throws(EngineError) -> String {
+        // The schema is assembled before any model call, so a schema the framework refuses never reaches it.
+        var schema: GenerationSchema?
+        if case .jsonSchema(let node) = format { schema = try GenerationSchemaBuilder.schema(node) }
         if let unavailable = Self.availabilityError() { throw unavailable }
         do {
             let session = LanguageModelSession(model: .default, tools: [], instructions: instructions)
             let options = GenerationOptions(temperature: temperature, maximumResponseTokens: maxTokens)
+            if let schema {
+                // Streamed schema snapshots reorder their keys, so the answer goes out whole.
+                let json = try await session.respond(to: prompt, schema: schema, options: options).content.jsonString
+                guard (try? JSONSerialization.jsonObject(with: Data(json.utf8), options: [.fragmentsAllowed])) != nil else {
+                    throw EngineError(.internalError, "structured output was not valid JSON")
+                }
+                if let onDelta { try await deliver(json, to: onDelta) }
+                return json
+            }
             guard let onDelta else {
                 return try await session.respond(to: prompt, options: options).content
             }
@@ -71,7 +83,8 @@ public struct AppleGenerationEngine: GenerationEngine {
                 case .guardrailViolation: return GenerationErrorClassifier.classify(.guardrail)
                 case .refusal: return GenerationErrorClassifier.classify(.refusal)
                 case .unsupportedLanguageOrLocale: return GenerationErrorClassifier.classify(.unsupportedLanguage)
-                case .unsupportedCapability, .unsupportedTranscriptContent, .unsupportedGenerationGuide: break
+                case .unsupportedGenerationGuide: return unusableSchema()
+                case .unsupportedCapability, .unsupportedTranscriptContent: break
                 @unknown default: break
                 }
             }
@@ -85,7 +98,8 @@ public struct AppleGenerationEngine: GenerationEngine {
             case .rateLimited: return GenerationErrorClassifier.classify(.unavailable("rateLimited"))
             case .concurrentRequests: return GenerationErrorClassifier.classify(.unavailable("concurrentRequests"))
             case .refusal: return GenerationErrorClassifier.classify(.refusal)
-            case .unsupportedGuide, .decodingFailure: break
+            case .unsupportedGuide: return unusableSchema()
+            case .decodingFailure: break
             @unknown default: break
             }
         }

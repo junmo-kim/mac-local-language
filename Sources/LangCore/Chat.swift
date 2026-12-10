@@ -27,13 +27,16 @@ public struct ChatRequest: Sendable, Equatable {
     public var stream: Bool
     /// `stream_options.include_usage`: end the stream with a usage chunk (counts are always 0).
     public var includeUsage: Bool
+    /// `response_format`: plain text or schema-constrained JSON.
+    public var format: ChatResponseFormat
     public init(messages: [ChatMessage], temperature: Double? = nil, maxTokens: Int? = nil,
-                stream: Bool = false, includeUsage: Bool = false) {
+                stream: Bool = false, includeUsage: Bool = false, format: ChatResponseFormat = .text) {
         self.messages = messages
         self.temperature = temperature
         self.maxTokens = maxTokens
         self.stream = stream
         self.includeUsage = includeUsage
+        self.format = format
     }
 }
 
@@ -120,12 +123,8 @@ extension Wire {
                 throw LangError(.invalidRequest, "only n = 1 is supported", fix: "send \"n\": 1 or omit it", field: "n", received: "\(n)")
             }
         }
-        if let f = value("response_format") {
-            guard let d = f as? [String: Any], d["type"] as? String == "text" else {
-                throw LangError(.invalidRequest, "only response_format {\"type\":\"text\"} is supported",
-                                fix: "send \"response_format\":{\"type\":\"text\"} or omit it; json_object and json_schema are not supported", field: "response_format", received: "\(f)")
-            }
-        }
+        var format = ChatResponseFormat.text
+        if let f = value("response_format") { format = try decodeResponseFormat(f) }
         for key in ["tools", "tool_choice"] where value(key) != nil {
             throw LangError(.invalidRequest, "\(key) is not supported", fix: "remove tools; tool calling is not supported", field: key)
         }
@@ -147,7 +146,51 @@ extension Wire {
             maxTokens = i
             break
         }
-        return ChatRequest(messages: messages, temperature: temperature, maxTokens: maxTokens, stream: stream, includeUsage: includeUsage)
+        return ChatRequest(messages: messages, temperature: temperature, maxTokens: maxTokens, stream: stream, includeUsage: includeUsage, format: format)
+    }
+
+    static let jsonSchemaExample = #"{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}}}"#
+
+    /// `response_format`: text, or json_schema with a schema from the supported subset. JSON mode
+    /// (`json_object`) has no schema to constrain the on-device model, so it is refused with the
+    /// json_schema equivalent.
+    private static func decodeResponseFormat(_ raw: Any) throws(LangError) -> ChatResponseFormat {
+        guard let dict = raw as? [String: Any] else {
+            throw LangError(.invalidRequest, "response_format must be an object",
+                            fix: "send \"response_format\":{\"type\":\"text\"} or \"response_format\":\(jsonSchemaExample)", field: "response_format", received: "\(raw)")
+        }
+        let type = dict["type"] as? String
+        switch type {
+        case "text":
+            return .text
+        case "json_schema":
+            guard let spec = dict["json_schema"] as? [String: Any] else {
+                throw LangError(.invalidRequest, "response_format json_schema needs a json_schema object",
+                                fix: "send \"response_format\":\(jsonSchemaExample)", field: "response_format.json_schema")
+            }
+            var name = "response"
+            if let rawName = spec["name"], !(rawName is NSNull) {
+                guard let n = rawName as? String, (1...64).contains(n.count),
+                      n.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) && $0.isASCII || $0 == "_" || $0 == "-" }) else {
+                    throw LangError(.invalidRequest, "json_schema.name must be 1 to 64 letters, digits, underscores or dashes",
+                                    fix: "send a name such as \"answer\" or omit it", field: "response_format.json_schema.name", received: "\(rawName)")
+                }
+                name = n
+            }
+            guard let schema = spec["schema"], !(schema is NSNull) else {
+                throw LangError(.invalidRequest, "response_format json_schema needs a schema",
+                                fix: "send \"response_format\":\(jsonSchemaExample)", field: JSONSchemaSubset.field)
+            }
+            return .jsonSchema(try JSONSchemaSubset.parse(schema, name: name))
+        case "json_object":
+            throw LangError(.invalidRequest, "response_format json_object is not supported",
+                            fix: "send \"response_format\":\(jsonSchemaExample); the on-device model needs a schema to guarantee JSON",
+                            field: "response_format.type", received: "json_object")
+        default:
+            throw LangError(.invalidRequest, "unsupported response_format type",
+                            fix: "send \"response_format\":{\"type\":\"text\"} or \"response_format\":\(jsonSchemaExample)",
+                            field: "response_format.type", received: type ?? "\(dict["type"] ?? "")")
+        }
     }
 
     private static func decodeChatMessage(_ item: Any, index i: Int) throws(LangError) -> ChatMessage {

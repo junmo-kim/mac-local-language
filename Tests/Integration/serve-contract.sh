@@ -390,6 +390,22 @@ grep -q 'POST /v1/chat/completions -> 200 stream$' "$work/server.log" || fail "I
 grep -q 'POST /v1/chat/completions -> 200 stream content_blocked' "$work/server.log" || fail "I-SRV-31 mid-stream error log line missing"
 if grep -q -e 'hi there' -e 'mock\]' -e 'midfail' "$work/server.log"; then fail "I-SRV-31 the server log contains prompt or completion text"; fi
 
+# I-SRV-32: response_format json_schema answers with JSON that follows the schema (the mock fills every
+# property); unsupported keywords and json_object are 400s naming the problem; streamed, the JSON is one piece
+schema='{"type":"json_schema","json_schema":{"name":"city_answer","strict":true,"schema":{"type":"object","properties":{"city":{"type":"string"},"population_millions":{"type":"number"}},"required":["city","population_millions"],"additionalProperties":false}}}'
+r=$(chatreq -d "{\"messages\":[{\"role\":\"user\",\"content\":\"capital?\"}],\"response_format\":$schema}" "$chat")
+expect_eq "I-SRV-32 status" "$(status_of "$r")" 200
+expect_eq "I-SRV-32 content" "$(json_get 'd["choices"][0]["message"]["content"]' <<<"$(body_of "$r")")" '{"city":"mock","population_millions":0}'
+expect_eq "I-SRV-32 content parses" "$(json_get 'sorted(json.loads(d["choices"][0]["message"]["content"]))' <<<"$(body_of "$r")")" "['city', 'population_millions']"
+r=$(chatreq -d '{"messages":[{"role":"user","content":"x"}],"response_format":{"type":"json_schema","json_schema":{"name":"a","schema":{"type":"object","properties":{"age":{"type":"integer","minimum":0}}}}}}' "$chat")
+expect_eq "I-SRV-32 unsupported keyword" "$(status_of "$r") $(json_get '[d["code"], d["field"], d["received"], d["fix"].startswith("remove \"minimum\" at .properties.age; maclang supports")]' <<<"$(body_of "$r")")" "400 ['invalid_request', 'response_format.json_schema.schema.properties.age', 'minimum', True]"
+r=$(chatreq -d '{"messages":[{"role":"user","content":"x"}],"response_format":{"type":"json_object"}}' "$chat")
+expect_eq "I-SRV-32 json_object" "$(status_of "$r") $(json_get '[d["field"], d["received"], "json_schema" in d["fix"]]' <<<"$(body_of "$r")")" "400 ['response_format.type', 'json_object', True]"
+streamreq -d "{\"messages\":[{\"role\":\"user\",\"content\":\"capital?\"}],\"stream\":true,\"response_format\":$schema}" "$chat" | sse_events >"$work/s32.json"
+chunks <"$work/s32.json" >"$work/s32.chunks"
+expect_eq "I-SRV-32 streamed pieces" "$(json_get '[c["choices"][0]["delta"]["content"] for c in d if c["choices"][0]["delta"].get("content")]' <"$work/s32.chunks")" "['{\"city\":\"mock\",\"population_millions\":0}']"
+expect_eq "I-SRV-32 streamed done" "$(json_get 'd[-1]["data"]' <"$work/s32.json")" "[DONE]"
+
 # --- transcription (mock engine) ---
 make_wav() { python3 -I -c 'import sys,wave,struct; w=wave.open(sys.argv[1],"wb"); w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(b"".join(struct.pack("<h", (i%100)*50) for i in range(int(sys.argv[2])))); w.close()' "$1" "$2"; }
 make_wav "$work/t.wav" 16000

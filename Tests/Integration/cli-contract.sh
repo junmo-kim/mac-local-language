@@ -409,6 +409,29 @@ for r in local server; do
   expect_eq "I-CLI-24 blocked $r exit" "$rc" 65
 done
 
+# I-CLI-25: generate --schema FILE constrains the answer to the JSON Schema (local and server routes print
+# the same JSON); unreadable files and unsupported keywords fail with a field and a fix
+printf '%s' '{"type":"object","properties":{"city":{"type":"string"},"population_millions":{"type":"number"}},"required":["city","population_millions"]}' >"$MACLANG_HOME/city.schema.json"
+printf '%s' '{"type":"object","properties":{"age":{"type":"integer","minimum":0}}}' >"$MACLANG_HOME/bad.schema.json"
+printf 'not json' >"$MACLANG_HOME/notjson.schema.json"
+expect_eq "I-CLI-25 local" "$(mock "$bin" generate "capital?" --schema "$MACLANG_HOME/city.schema.json" --route local)" '{"city":"mock","population_millions":0}'
+expect_eq "I-CLI-25 server" "$(mock "$bin" generate "capital?" --schema "$MACLANG_HOME/city.schema.json" --route server)" '{"city":"mock","population_millions":0}'
+expect_eq "I-CLI-25 stream" "$(mock "$bin" generate "capital?" --schema "$MACLANG_HOME/city.schema.json" --stream --route server)" '{"city":"mock","population_millions":0}'
+expect_eq "I-CLI-25 json content" "$(mock "$bin" generate "capital?" --schema "$MACLANG_HOME/city.schema.json" --format json | python3 -I -c 'import json,sys; print(json.loads(json.load(sys.stdin)["choices"][0]["message"]["content"])["city"])')" mock
+for r in local server; do
+  set +e; mock "$bin" generate "q" --schema "$MACLANG_HOME/bad.schema.json" --route $r >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+  expect_eq "I-CLI-25 unsupported $r exit" "$rc" 64
+  grep -q '^field: response_format.json_schema.schema.properties.age$' "$MACLANG_HOME/err" || fail "I-CLI-25 unsupported $r field: $(cat "$MACLANG_HOME/err")"
+  grep -q '^received: minimum$' "$MACLANG_HOME/err" || fail "I-CLI-25 unsupported $r received"
+done
+set +e; mock "$bin" generate "q" --schema "$MACLANG_HOME/missing.json" >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-25 missing exit" "$rc" 64
+grep -q '^field: --schema$' "$MACLANG_HOME/err" || fail "I-CLI-25 missing field: $(cat "$MACLANG_HOME/err")"
+grep -q "^received: $MACLANG_HOME/missing.json$" "$MACLANG_HOME/err" || fail "I-CLI-25 missing received"
+set +e; mock "$bin" generate "q" --schema "$MACLANG_HOME/notjson.schema.json" >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-25 not json exit" "$rc" 64
+grep -q '^field: --schema$' "$MACLANG_HOME/err" || fail "I-CLI-25 not json field: $(cat "$MACLANG_HOME/err")"
+
 # I-CLI-7: server error codes map to exit codes
 set +e; mock "$bin" translate "x" --from en --to xx --route server >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
 expect_eq "I-CLI-7 exit" "$rc" "69"

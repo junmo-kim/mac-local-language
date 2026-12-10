@@ -8,24 +8,38 @@ public typealias GenerationDeltaSink = @Sendable (String) async throws -> Void
 
 public protocol GenerationEngine: Sendable {
     /// One on-device completion. `instructions` are the system-level directions, `prompt` the user turn.
-    /// With `onDelta` the completion streams: every new piece goes to the sink as soon as the model
-    /// produces it, and the whole text is still returned at the end.
+    /// `format` .jsonSchema constrains the answer to JSON that follows the schema. With `onDelta` the
+    /// completion streams: every new piece goes to the sink as soon as the model produces it (a schema
+    /// answer is one piece: its snapshots are not cumulative), and the whole text is still returned.
     func generate(instructions: String?, prompt: String, temperature: Double?, maxTokens: Int?,
-                  onDelta: GenerationDeltaSink?) async throws(EngineError) -> String
+                  format: ChatResponseFormat, onDelta: GenerationDeltaSink?) async throws(EngineError) -> String
 }
 
 extension GenerationEngine {
-    /// One completion without streaming.
+    /// One plain-text completion without streaming.
     public func generate(instructions: String?, prompt: String, temperature: Double?, maxTokens: Int?) async throws(EngineError) -> String {
-        try await generate(instructions: instructions, prompt: prompt, temperature: temperature, maxTokens: maxTokens, onDelta: nil)
+        try await generate(instructions: instructions, prompt: prompt, temperature: temperature, maxTokens: maxTokens, format: .text, onDelta: nil)
+    }
+
+    /// One plain-text completion, streamed when `onDelta` is given.
+    public func generate(instructions: String?, prompt: String, temperature: Double?, maxTokens: Int?,
+                         onDelta: GenerationDeltaSink?) async throws(EngineError) -> String {
+        try await generate(instructions: instructions, prompt: prompt, temperature: temperature, maxTokens: maxTokens, format: .text, onDelta: onDelta)
     }
 
     /// Build the prompt from a decoded chat request and generate. Shared by the CLI's local route and the server.
     public func generate(_ request: ChatRequest, onDelta: GenerationDeltaSink? = nil) async throws(EngineError) -> String {
         let built = ChatPrompt.build(request.messages)
         return try await generate(instructions: built.instructions, prompt: built.prompt,
-                                  temperature: request.temperature, maxTokens: request.maxTokens, onDelta: onDelta)
+                                  temperature: request.temperature, maxTokens: request.maxTokens,
+                                  format: request.format, onDelta: onDelta)
     }
+}
+
+/// The schema could not be turned into a generation schema or the model cannot follow it.
+func unusableSchema() -> EngineError {
+    EngineError(.invalidRequest, "the on-device model cannot use this schema",
+                fix: "simplify the schema (fewer nesting levels and properties) and retry", field: JSONSchemaSubset.field)
 }
 
 /// A sink failure means the receiver is gone; generation stops like a cancelled call.
