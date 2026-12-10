@@ -52,18 +52,22 @@ struct ServerSettings: Sendable {
     let supervised: Bool
 }
 
-/// Everything a request handler needs. Translation goes through `gate` and `withTimeout`.
+/// Everything a request handler needs. Translation goes through `gate` and `withTimeout`, speech
+/// through its own `speechGate`, so a long synthesis never holds a translation back.
 /// The language catalog does not: it only queries `LanguageAvailability` (no sessions), and
 /// its ~16 s start-up warm-up must not hold the first translation behind it.
 final class ServerContext: Sendable {
     let engine: any TranslationEngine
     let gate = SerialGate()
+    let speech: SpeechService
+    let speechGate = SerialGate()
     let catalog: LanguageCatalog
     let settings: ServerSettings
     let healthBody: String
 
-    init(engine: any TranslationEngine, settings: ServerSettings) {
+    init(engine: any TranslationEngine, speech: SpeechService, settings: ServerSettings) {
         self.engine = engine
+        self.speech = speech
         self.settings = settings
         self.catalog = LanguageCatalog(validate: { (s: StrategyOption?) throws(EngineError) in try engine.validateStrategy(s) }) { strategy, from in
             try await engine.languages(strategy: strategy, from: from)
@@ -81,6 +85,15 @@ final class ServerContext: Sendable {
         let gate = self.gate
         return try await withTimeout(seconds: settings.engineTimeout) {
             try await gate.run { try await operation(engine) }
+        }
+    }
+
+    /// Serialized, time-bounded speech call on the speech queue. Same timeout semantics as `engineCall`.
+    func speechCall<T: Sendable>(_ operation: @escaping @Sendable (SpeechService) async throws -> T) async throws(EngineError) -> T {
+        let speech = self.speech
+        let gate = self.speechGate
+        return try await withTimeout(seconds: settings.engineTimeout) {
+            try await gate.run { try await operation(speech) }
         }
     }
 }
@@ -116,9 +129,9 @@ extension HTTPServer {
         IO.warn("maclang serve: \(message)")
     }
 
-    static func run(settings: ServerSettings, engine: any TranslationEngine) async -> Int32 {
+    static func run(settings: ServerSettings, engine: any TranslationEngine, speech: SpeechService) async -> Int32 {
         signal(SIGPIPE, SIG_IGN)
-        let context = ServerContext(engine: engine, settings: settings)
+        let context = ServerContext(engine: engine, speech: speech, settings: settings)
 
         func alreadyRunningOrFail(_ reason: String) -> Int32 {
             let clientHost = Config(host: settings.host, port: settings.port).clientHost
@@ -274,6 +287,7 @@ extension HTTPServer {
     /// Method each known path accepts (for the 405 fix).
     private static let allowedMethod: [String: String] = [
         "/health": "GET", "/translate": "POST", "/detect": "POST", "/languages": "GET",
+        "/v1/audio/speech": "POST", "/voices": "GET",
     ]
 
     private static func route(_ req: HTTPRequest, path: String, context: ServerContext) async -> HTTPResult {
@@ -292,7 +306,13 @@ extension HTTPServer {
                 return HTTPResult(status: 200, body: Wire.jsonBody(Wire.detect(found)))
             case ("/languages", "GET"):
                 return try await languages(query: req.path, context: context)
-            case ("/health", _), ("/translate", _), ("/detect", _), ("/languages", _):
+            case ("/v1/audio/speech", "POST"):
+                let request = try Wire.decodeSpeech(body: req.body, contentType: contentType)
+                let audio = try await context.speechCall { speech in try await speech.speak(request) }
+                return HTTPResult(status: 200, contentType: request.format.contentType, data: audio)
+            case ("/voices", "GET"):
+                return try voices(query: req.path, context: context)
+            case ("/health", _), ("/translate", _), ("/detect", _), ("/languages", _), ("/v1/audio/speech", _), ("/voices", _):
                 let allowed = allowedMethod[path] ?? "GET"
                 return errorResult(LangError(.methodNotAllowed, "method \(req.method) not allowed for \(path)",
                                              fix: "use \(allowed) \(path)", field: "method", received: req.method))
@@ -322,6 +342,15 @@ extension HTTPServer {
         }
         let value = Wire.translateResponse(results, batch: tr.isBatch, alternatives: tr.alternatives)
         return HTTPResult(status: 200, body: Wire.jsonBody(value))
+    }
+
+    private static func voices(query path: String, context: ServerContext) throws(LangError) -> HTTPResult {
+        var language: String?
+        if let q = path.firstIndex(of: "?"), let raw = Wire.parseForm(String(path[path.index(after: q)...]))["language"] as? String {
+            language = try VoiceLanguage.normalize(raw, field: "language")
+        }
+        let voices = VoiceInfo.filter(context.speech.voices(), language: language)
+        return HTTPResult(status: 200, body: Wire.jsonBody(Wire.voices(voices)))
     }
 
     private static func languages(query path: String, context: ServerContext) async throws(LangError) -> HTTPResult {
@@ -422,6 +451,7 @@ extension HTTPServer {
         case 404: return "Not Found"
         case 405: return "Method Not Allowed"
         case 413: return "Content Too Large"
+        case 422: return "Unprocessable Content"
         case 500: return "Internal Server Error"
         case 504: return "Gateway Timeout"
         default: return "Status \(status)"

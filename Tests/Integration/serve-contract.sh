@@ -195,6 +195,93 @@ expect_eq "undetected-source detect code" "$(json_get 'd["code"]' <<<"$(body_of 
 # the server survives all of that
 expect_eq "I-SRV-7 alive" "$(json_get 'd["status"]' <<<"$(curl -s "$base/health")")" ok
 
+# Speech: helpers
+wav_info() { python3 -I -c 'import sys,wave; w=wave.open(sys.argv[1]); print(w.getnchannels(), w.getsampwidth()*8, w.getframerate(), w.getnframes())' "$1"; }
+header_of() { tr -d '\r' <"$1" | awk -v k="$2" 'tolower($0) ~ "^" tolower(k) ":" { sub(/^[^:]*: */, ""); print; exit }'; }
+speech() { # speech <outfile> <json>  -> prints status; headers in $work/hdr
+  curl -s --max-time 10 -D "$work/hdr" -o "$1" -w '%{http_code}' -H 'Content-Type: application/json' -H 'Authorization: Bearer x' -d "$2" "$base/v1/audio/speech"
+}
+
+# I-SRV-12: xiaozhi-shaped request -> 200 audio/wav, 16-bit mono 24 kHz
+st=$(speech "$work/s12.wav" '{"model":"yuna","input":"안녕하세요","voice":"Mocka","response_format":"wav","speed":1.0}')
+expect_eq "I-SRV-12 status" "$st" 200
+expect_eq "I-SRV-12 content-type" "$(header_of "$work/hdr" Content-Type)" "audio/wav"
+expect_eq "I-SRV-12 content-length" "$(header_of "$work/hdr" Content-Length)" "$(wc -c <"$work/s12.wav" | tr -d ' ')"
+expect_eq "I-SRV-12 connection" "$(header_of "$work/hdr" Connection)" "close"
+[[ "$(head -c 4 "$work/s12.wav")" == "RIFF" && "$(dd if="$work/s12.wav" bs=1 skip=8 count=4 2>/dev/null)" == "WAVE" ]] || fail "I-SRV-12 RIFF/WAVE header"
+read -r ch bits rate frames <<<"$(wav_info "$work/s12.wav")"
+expect_eq "I-SRV-12 channels" "$ch" 1
+expect_eq "I-SRV-12 bits" "$bits" 16
+expect_eq "I-SRV-12 rate" "$rate" 24000
+(( frames > 0 )) || fail "I-SRV-12 no frames"
+# form body works too
+st=$(curl -s --max-time 10 -o "$work/s12f.wav" -w '%{http_code}' -d 'input=hello+world&voice=Mockb' "$base/v1/audio/speech")
+expect_eq "I-SRV-12 form status" "$st" 200
+
+# I-SRV-13: pcm is headerless s16le; an omitted voice picks the language's voice
+st=$(speech "$work/s13.pcm" '{"input":"안녕하세요","response_format":"pcm"}')
+expect_eq "I-SRV-13 status" "$st" 200
+expect_eq "I-SRV-13 content-type" "$(header_of "$work/hdr" Content-Type)" "audio/pcm"
+pcm_bytes=$(wc -c <"$work/s13.pcm" | tr -d ' ')
+(( pcm_bytes % 2 == 0 )) || fail "I-SRV-13 odd byte count $pcm_bytes"
+# mock: 5 characters x 0.05 s x 24000 Hz x 2 bytes = 12000 (resampling may add or drop one sample)
+(( pcm_bytes >= 11998 && pcm_bytes <= 12002 )) || fail "I-SRV-13 pcm length $pcm_bytes"
+st=$(speech "$work/s13b.wav" '{"input":"안녕하세요","voice":"mock.ko.premium"}')
+expect_eq "I-SRV-13 explicit id status" "$st" 200
+expect_eq "I-SRV-13 wav = header + pcm" "$(wc -c <"$work/s13b.wav" | tr -d ' ')" "$((pcm_bytes + 44))"
+
+# I-SRV-14: errors are JSON with the standard shape
+r=$(req -H 'Content-Type: application/json' -d '{"input":"hi","response_format":"mp3"}' "$base/v1/audio/speech")
+expect_eq "I-SRV-14 mp3 status" "$(status_of "$r")" 400
+expect_eq "I-SRV-14 mp3 body" "$(json_get '[d["code"], d["field"], d["received"]]' <<<"$(body_of "$r")")" "['invalid_request', 'response_format', 'mp3']"
+json_get '"pcm" in d["fix"] and "wav" in d["fix"]' <<<"$(body_of "$r")" | grep -q True || fail "I-SRV-14 mp3 fix: $(body_of "$r")"
+r=$(req -H 'Content-Type: application/json' -d '{"input":"안녕하세요","voice":"nope"}' "$base/v1/audio/speech")
+expect_eq "I-SRV-14 voice status" "$(status_of "$r")" 400
+expect_eq "I-SRV-14 voice body" "$(json_get '[d["code"], d["field"], d["received"]]' <<<"$(body_of "$r")")" "['unsupported_voice', 'voice', 'nope']"
+long=$(python3 -I -c 'import json; print(json.dumps({"input": "가"*4097}))')
+r=$(req -H 'Content-Type: application/json' -d "$long" "$base/v1/audio/speech")
+expect_eq "I-SRV-14 4097 status" "$(status_of "$r")" 400
+expect_eq "I-SRV-14 4097 body" "$(json_get '[d["code"], d["field"]]' <<<"$(body_of "$r")")" "['invalid_request', 'input']"
+long=$(python3 -I -c 'import json; print(json.dumps({"input": "가"*4096}))')
+r=$(req -H 'Content-Type: application/json' -d "$long" "$base/v1/audio/speech")
+expect_eq "I-SRV-14 4096 ok" "$(status_of "$r" | head -c 3)" 200
+r=$(req -H 'Content-Type: application/json' -d '{"voice":"x"}' "$base/v1/audio/speech")
+expect_eq "I-SRV-14 missing input" "$(json_get '[d["code"], d["field"]]' <<<"$(body_of "$r")")" "['invalid_request', 'input']"
+r=$(req -H 'Content-Type: application/json' -d '{"input":"hi","speed":9}' "$base/v1/audio/speech")
+expect_eq "I-SRV-14 speed" "$(json_get 'd["field"]' <<<"$(body_of "$r")")" speed
+r=$(req -H 'Content-Type: application/json' -d '{"input":"hi","stream_format":"sse"}' "$base/v1/audio/speech")
+expect_eq "I-SRV-14 sse" "$(json_get '[d["code"], d["field"]]' <<<"$(body_of "$r")")" "['invalid_request', 'stream_format']"
+r=$(req "$base/v1/audio/speech")
+expect_eq "I-SRV-14 405 status" "$(status_of "$r")" 405
+expect_eq "I-SRV-14 405 body" "$(json_get '[d["code"], d["fix"], d["received"]]' <<<"$(body_of "$r")")" "['method_not_allowed', 'use POST /v1/audio/speech', 'GET']"
+r=$(req -X POST "$base/voices")
+expect_eq "I-SRV-14 405 voices" "$(json_get 'd["fix"]' <<<"$(body_of "$r")")" "use GET /voices"
+r=$(req "$base/voices?language=xx-INVALID")
+expect_eq "I-SRV-14 voices bad language status" "$(status_of "$r")" 400
+expect_eq "I-SRV-14 voices bad language body" "$(json_get '[d["code"], d["field"], d["received"]]' <<<"$(body_of "$r")")" "['invalid_request', 'language', 'xx-INVALID']"
+
+# I-SRV-15: nothing audible is an error, never a silent 200
+r=$(req -H 'Content-Type: application/json' -d '{"input":"[[silent]]","voice":"Mocka"}' "$base/v1/audio/speech")
+expect_eq "I-SRV-15 status" "$(status_of "$r")" 422
+expect_eq "I-SRV-15 code" "$(json_get 'd["code"]' <<<"$(body_of "$r")")" no_audio
+json_get '"maclang doctor" in d["fix"]' <<<"$(body_of "$r")" | grep -q True || fail "I-SRV-15 fix: $(body_of "$r")"
+
+# I-SRV-18: voices
+r=$(req "$base/voices")
+expect_eq "I-SRV-18 status" "$(status_of "$r")" 200
+expect_eq "I-SRV-18 body" "$(body_of "$r")" '[{"id":"mock.en","name":"Mockb","language":"en-US","quality":"default"},{"id":"mock.ko.premium","name":"Mocka (Premium)","language":"ko-KR","quality":"premium"},{"id":"mock.ko.compact","name":"Mocka","language":"ko-KR","quality":"default"}]'
+r=$(req "$base/voices?language=ko")
+expect_eq "I-SRV-18 ko ids" "$(json_get '[v["id"] for v in d]' <<<"$(body_of "$r")")" "['mock.ko.premium', 'mock.ko.compact']"
+r=$(req "$base/voices?language=ja")
+expect_eq "I-SRV-18 ja empty" "$(body_of "$r")" "[]"
+
+# Privacy: the speech path logs the request line only
+curl -s -H 'Content-Type: application/json' -d '{"input":"sekrit-speech-xyz","voice":"Mockb"}' "$base/v1/audio/speech" -o /dev/null
+if grep -q 'sekrit-speech-xyz' "$work/server.log"; then fail "log leaked speech input"; fi
+if grep -q 'Mockb' "$work/server.log"; then fail "log leaked the voice"; fi
+grep -q 'POST /v1/audio/speech -> 200' "$work/server.log" || fail "speech request log line missing"
+grep -q 'POST /v1/audio/speech -> 422 no_audio' "$work/server.log" || fail "speech error log line missing"
+
 # Privacy: logs never contain request text or translations
 curl -s -H 'Content-Type: application/json' -d '{"q":"sekrit-text-xyz","source":"en","target":"ko"}' "$base/translate" >/dev/null
 if grep -q 'sekrit-text-xyz' "$work/server.log"; then fail "log leaked request text"; fi
@@ -250,6 +337,39 @@ expect_eq "engine-timeout status" "$(status_of "$r")" 504
 expect_eq "engine-timeout code" "$(json_get 'd["code"]' <<<"$(body_of "$r")")" timeout
 (( elapsed < 2500 )) || fail "engine-timeout took ${elapsed}ms"
 kill -TERM "$to_pid"; wait "$to_pid" 2>/dev/null || true
+unset MACLANG_MOCK_DELAY_MS
+
+# I-SRV-16: a stuck synthesis is bounded by --engine-timeout
+export MACLANG_MOCK_DELAY_MS=3000
+server_args="--engine-timeout 1"
+start_server "$work/speech-timeout.log"
+sto_pid=$started_pid
+server_args=""
+start=$(now_ms)
+r=$(req -H 'Content-Type: application/json' -d '{"input":"안녕하세요"}' "$base/v1/audio/speech")
+elapsed=$(( $(now_ms) - start ))
+expect_eq "I-SRV-16 status" "$(status_of "$r")" 504
+expect_eq "I-SRV-16 code" "$(json_get 'd["code"]' <<<"$(body_of "$r")")" timeout
+(( elapsed < 2500 )) || fail "I-SRV-16 took ${elapsed}ms"
+kill -TERM "$sto_pid"; wait "$sto_pid" 2>/dev/null || true
+unset MACLANG_MOCK_DELAY_MS
+
+# I-SRV-17: speech and translation run on separate queues (1500 ms each, concurrently < 2800 ms)
+export MACLANG_MOCK_DELAY_MS=1500
+start_server "$work/queues.log"
+q_pid=$started_pid
+start=$(now_ms)
+curl -s --max-time 10 -o "$work/q-speech.wav" -w '%{http_code}' -H 'Content-Type: application/json' -d '{"input":"안녕하세요"}' "$base/v1/audio/speech" >"$work/q-speech.status" &
+speech_job=$!
+curl -s --max-time 10 -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"q":"x","source":"en","target":"ko"}' "$base/translate" >"$work/q-translate.status" &
+translate_job=$!
+wait "$speech_job" "$translate_job"
+elapsed=$(( $(now_ms) - start ))
+expect_eq "I-SRV-17 speech status" "$(cat "$work/q-speech.status")" 200
+expect_eq "I-SRV-17 translate status" "$(cat "$work/q-translate.status")" 200
+(( elapsed < 2800 )) || fail "I-SRV-17 queues are not separate (${elapsed}ms)"
+(( elapsed >= 1400 )) || fail "I-SRV-17 mock delay not applied (${elapsed}ms)"
+kill -TERM "$q_pid"; wait "$q_pid" 2>/dev/null || true
 unset MACLANG_MOCK_DELAY_MS
 
 # I-SRV-10: another program holds the port -> exit 1

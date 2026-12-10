@@ -356,8 +356,9 @@ enum ServeCommand {
     static let help = """
     maclang serve [--host H] [--port N] [--max-body-kib K] [--engine-timeout SEC]
 
-    Run the LibreTranslate-compatible HTTP server (POST /translate, POST /detect, GET /languages,
-    GET /health). Host and port default to <home>/config.json (127.0.0.1:9091). --max-body-kib
+    Run the HTTP server: LibreTranslate-compatible translation (POST /translate, POST /detect,
+    GET /languages), OpenAI-compatible speech (POST /v1/audio/speech, GET /voices) and GET /health.
+    Host and port default to <home>/config.json (127.0.0.1:9091). --max-body-kib
     defaults to 1024 and --engine-timeout to 30. The real engine needs a GUI login session; the
     command refuses to start (exit 75) without one.
     """
@@ -391,6 +392,7 @@ enum ServeCommand {
             session: session.name, label: paths.label,
             supervised: environment["XPC_SERVICE_NAME"] == paths.label)
         let engine = EngineFactory.make(env: environment, timeoutSeconds: engineTimeout)
-        return await HTTPServer.run(settings: settings, engine: engine)
+        let speech = SpeechService(engine: EngineFactory.makeSpeech(env: environment))
+        return await HTTPServer.run(settings: settings, engine: engine, speech: speech)
     }
 }
