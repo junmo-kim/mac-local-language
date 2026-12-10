@@ -58,6 +58,46 @@ PY
 printf '{"host":"127.0.0.1","port":%d}' "$port" >"$MACLANG_HOME/config.json"
 echo "session of this shell: $(launchctl managername)"
 
+# --- speech checks (R-13..R-15), run against the auto-started server and again against the LaunchAgent one ---
+wav_seconds() { python3 -I -c 'import sys,wave; w=wave.open(sys.argv[1]); print("%.3f" % (w.getnframes()/w.getframerate()))' "$1"; }
+at_least() { python3 -I -c 'import sys; sys.exit(0 if float(sys.argv[1]) >= float(sys.argv[2]) else 1)' "$1" "$2"; }
+speech_checks() {
+  local tag=$1 start ms sec st
+  # R-13: CLI speak. From a shell outside the GUI session this is the server route (auto-start).
+  start=$(now_ms)
+  set +e; "$bin" speak "오늘 저녁 일곱 시에 거실 불을 켜 드릴게요." --voice yuna --out "$MACLANG_HOME/r13.wav" 2>"$MACLANG_HOME/err"; rc=$?; set -e
+  [[ $rc == 0 ]] || fail "R-13 ($tag) exit $rc: $(cat "$MACLANG_HOME/err")"
+  ms=$(( $(now_ms) - start ))
+  sec=$(wav_seconds "$MACLANG_HOME/r13.wav")
+  at_least "$sec" 0.5 || fail "R-13 ($tag) audio only ${sec}s"
+  (( ms < 10000 )) || fail "R-13 ($tag) took ${ms}ms (>= 10000ms)"
+  [[ -n "${E2E_SAMPLE_DIR:-}" ]] && cp "$MACLANG_HOME/r13.wav" "$E2E_SAMPLE_DIR/sample-maclang.wav"
+  echo "R-13 ok ($tag): ${sec}s of audio in ${ms}ms"
+  r13_ms=$ms
+
+  # R-14: xiaozhi-shaped request straight to the server.
+  st=$(curl -s --max-time 15 -D "$MACLANG_HOME/hdr" -o "$MACLANG_HOME/r14.wav" -w '%{http_code}' -H 'Content-Type: application/json' -H 'Authorization: Bearer x' \
+    -d '{"model":"yuna","input":"오늘 저녁 일곱 시에 거실 불을 켜 드릴게요.","voice":"yuna","response_format":"wav","speed":1.0}' "$base/v1/audio/speech")
+  expect_eq "R-14 ($tag) status" "$st" 200
+  tr -d '\r' <"$MACLANG_HOME/hdr" | grep -qi '^content-type: audio/wav$' || fail "R-14 ($tag) content-type: $(cat "$MACLANG_HOME/hdr")"
+  sec=$(wav_seconds "$MACLANG_HOME/r14.wav")
+  at_least "$sec" 0.5 || fail "R-14 ($tag) audio only ${sec}s"
+  echo "R-14 ok ($tag): ${sec}s"
+  # Observation only: how the real engine treats punctuation-only text after blanks.
+  st=$(curl -s --max-time 15 -o "$MACLANG_HOME/r14p.out" -w '%{http_code}' -H 'Content-Type: application/json' -d '{"input":"   .","voice":"yuna"}' "$base/v1/audio/speech")
+  if [[ $st == 200 ]]; then note "R-14 ($tag) '   .' -> 200, $(wav_seconds "$MACLANG_HOME/r14p.out")s of audio"
+  else note "R-14 ($tag) '   .' -> $st $(tr -d '\n' <"$MACLANG_HOME/r14p.out" | head -c 200)"; fi
+
+  # R-15: the Korean premium voice is installed and listed (locally and through the server).
+  "$bin" voices --language ko --format json >"$MACLANG_HOME/r15.json"
+  if grep -q 'com.apple.voice.premium.ko-KR.Yuna' "$MACLANG_HOME/r15.json"; then
+    curl -s --max-time 5 "$base/voices?language=ko" | grep -q 'com.apple.voice.premium.ko-KR.Yuna' || fail "R-15 ($tag) GET /voices lacks the Yuna premium voice"
+    echo "R-15 ok ($tag)"
+  else
+    note "R-15 ($tag) skipped: com.apple.voice.premium.ko-KR.Yuna is not installed ($(python3 -I -c 'import json,sys; print([v["id"] for v in json.load(sys.stdin)])' <"$MACLANG_HOME/r15.json"))"
+  fi
+}
+
 # --- Phase 5: auto-started server ------------------------------------------------------------
 # R-1: first call builds+signs the bundle, opens it in the GUI session and forwards the request.
 # No --strategy: the engine must resolve the system's preferred strategy itself (E-STR).
@@ -109,6 +149,8 @@ echo "R-4 ok: $(tr '\n' ' ' <"$MACLANG_HOME/err")"
   || fail "R-5 ko missing from en targets"
 echo "R-5 ok"
 
+speech_checks "auto-started server"
+
 # R-6: strategy (expected: low-latency not installed -> 69 not_installed; record what the OS does)
 set +e; "$bin" translate "hello" --from en --to ko --strategy low-latency >"$MACLANG_HOME/r6.out" 2>"$MACLANG_HOME/err"; rc=$?; set -e
 if [[ $rc == 69 ]] && grep -q 'not_installed' "$MACLANG_HOME/err"; then
@@ -156,6 +198,9 @@ expect_eq "R-7 session" "$(health_field session)" Aqua
 [[ -f "$MACLANG_LAUNCH_AGENTS_DIR/$label.plist" ]] || fail "R-7 plist missing"
 [[ ! -e "$MACLANG_HOME/bootstrap-request" && ! -e "$MACLANG_HOME/bootstrap-result" ]] || fail "R-7 handshake files left behind"
 echo "R-7 ok (pid $(health_field pid))"
+
+# R-13..R-15 again, now against the server launchd started itself.
+speech_checks "LaunchAgent server"
 
 # install-validation: an install that fails validation (new port held by another program) changes nothing.
 pid_before=$(health_field pid)
@@ -240,5 +285,5 @@ set +e
 [[ "$(launchctl print "gui/$uid" 2>/dev/null | grep -c 'maclang.e2e')" == 0 ]] || fail "launchd still lists maclang.e2e"
 [[ -z "$(pgrep -f 'maclang.e2e')" ]] || fail "maclang.e2e process still running"
 set -e
-echo "timings: R-1 ${r1_ms}ms, R-2 ${r2_ms}ms"
+echo "timings: R-1 ${r1_ms}ms, R-2 ${r2_ms}ms, last R-13 ${r13_ms}ms"
 echo "ok: session e2e"
