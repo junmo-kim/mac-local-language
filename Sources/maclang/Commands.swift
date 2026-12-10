@@ -115,7 +115,7 @@ func foreignPortError(_ config: Config) -> CLIError {
 enum Forward {
     /// One round trip to the server, starting it if needed. `timeout` bounds the whole call: the
     /// health probe, bundle build, server start-up wait and the request itself.
-    static func call(method: String, path: String, body: Data?, timeout: Double) throws -> HTTPResponse {
+    static func call(method: String, path: String, body: Data?, contentType: String = "application/json", timeout: Double) throws -> HTTPResponse {
         let deadline = Date().addingTimeInterval(timeout)
         let paths = currentPaths()
         let config = try loadConfig(paths)
@@ -139,7 +139,7 @@ enum Forward {
         if let warning = Version.mismatchWarning(server: info.version, cli: Version.current) {
             IO.warn(warning)
         }
-        let result = client.request(method: method, path: path, body: body, timeout: deadline.timeIntervalSinceNow)
+        let result = client.request(method: method, path: path, body: body, contentType: contentType, timeout: deadline.timeIntervalSinceNow)
         switch result {
         case .success(let response):
             guard response.status == 200 else { throw CLIError(serverStatus: response.status, body: response.body) }
@@ -402,6 +402,103 @@ enum VoicesCommand {
         let languageCode = try voiceLanguage(args)
         let voices = VoiceInfo.filter(EngineFactory.makeSpeech(env: environment).voices(), language: languageCode)
         IO.emitText(render(Wire.voices(voices), as: format))
+        return 0
+    }
+}
+
+// MARK: - transcribe
+
+enum TranscribeCommand {
+    static let help = """
+    maclang transcribe FILE [--language L] [--format text|json] [--timeout SEC] [--route auto|local|server]
+    maclang transcribe --list-languages [--format yaml|json]
+
+    Transcribe an audio file (WAV, AIFF, CAF, M4A/AAC, MP3, FLAC; `-` reads the bytes from stdin) with
+    the on-device speech recognizer and print the text. --language takes a code such as ko or en-US
+    (optional when only one language is installed). Only installed languages work: maclang does not
+    download speech models, and an uninstalled language fails with not_installed (exit 69).
+    --format json prints exactly what the HTTP endpoint returns ({"text":"…"}). --timeout defaults to 600:
+    recognition of a long recording takes minutes.
+    Outside a GUI login session the request is forwarded to the login-session server (--route).
+    --list-languages prints the installed and supported recognition languages (always local).
+    """
+
+    static func run(_ rest: [String]) async throws -> Int32 {
+        let args = ArgParser.parse(rest, booleanFlags: ["help", "list-languages"])
+        if wantsHelp(args) { IO.emitText(help + "\n"); return 0 }
+        if args.flag("list-languages") {
+            let format = try resolveFormat(args, default: .yaml, allowed: [.json, .yaml])
+            let service = TranscriptionService(engine: EngineFactory.makeTranscription(env: environment))
+            async let installedLocales = service.installedLocales()
+            async let supportedLocales = service.supportedLocales()
+            let (installed, supported) = await (installedLocales, supportedLocales)
+            IO.emitText(render(Wire.transcriptionLanguages(installed: installed, supported: supported), as: format))
+            return 0
+        }
+
+        let timeout = try optDouble(args, "timeout") ?? TranscriptionTimeout.defaultSeconds
+        let format = try resolveFormat(args, default: .text, allowed: [.text, .json])
+        let languageRaw = try optString(args, "language")
+        guard args.positionals.count <= 1 else {
+            throw CLIError("expected a single FILE argument, got \(args.positionals.count)",
+                           fix: "transcribe one file at a time: `maclang transcribe speech.wav --language ko`", field: "FILE",
+                           received: args.positionals.joined(separator: " "))
+        }
+        guard let file = args.firstPositional else {
+            throw CLIError("missing the audio FILE", fix: "pass an audio file or `-` for stdin: `maclang transcribe speech.wav --language ko`", field: "FILE")
+        }
+        let route = try resolveRoute(args)
+
+        var stdinBytes: Data?
+        if file == "-" {
+            let bytes = FileHandle.standardInput.readDataToEndOfFile()
+            stdinBytes = bytes
+            guard !bytes.isEmpty else {
+                throw CLIError("stdin has no audio", fix: "pipe an audio file: `maclang transcribe - --language ko < speech.wav`", field: "FILE", received: "-")
+            }
+        } else {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: file, isDirectory: &isDirectory), !isDirectory.boolValue,
+                  FileManager.default.isReadableFile(atPath: file) else {
+                throw CLIError("cannot read the audio file", fix: "pass the path of a readable audio file, e.g. `maclang transcribe speech.wav --language ko`",
+                               field: "FILE", received: file)
+            }
+        }
+
+        let audio = stdinBytes
+        let text: String
+        if route == .local {
+            let service = TranscriptionService(engine: EngineFactory.makeTranscription(env: environment))
+            let url = URL(fileURLWithPath: file)
+            do {
+                text = try await withTimeout(seconds: timeout) {
+                    if let audio { return try await service.transcribe(audio: audio, language: languageRaw) }
+                    return try await service.transcribe(fileURL: url, language: languageRaw)
+                }
+            } catch { throw CLIError(TranscriptionTimeout.rewrite(error, seconds: timeout, local: true)) }
+        } else {
+            let body: Data
+            if let audio { body = audio } else {
+                guard let bytes = FileManager.default.contents(atPath: file) else {
+                    throw CLIError("cannot read the audio file", fix: "pass the path of a readable audio file, e.g. `maclang transcribe speech.wav --language ko`",
+                                   field: "FILE", received: file)
+                }
+                body = bytes
+            }
+            var query = "response_format=json"
+            if let languageRaw {
+                let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
+                query += "&language=" + (languageRaw.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")
+            }
+            let response = try Forward.call(method: "POST", path: "/v1/audio/transcriptions?\(query)", body: body,
+                                            contentType: "application/octet-stream", timeout: timeout)
+            do { text = try Wire.decodeTranscriptionResponse(response.body) } catch { throw CLIError(error) }
+        }
+
+        switch format {
+        case .json: IO.emitText(Wire.jsonBody(Wire.transcription(text: text)))
+        default: IO.emitText(text + "\n")
+        }
         return 0
     }
 }

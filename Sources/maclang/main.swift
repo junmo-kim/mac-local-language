@@ -14,6 +14,8 @@ func printUsage() {
       languages [--from LANG] [--strategy S] [--format yaml|json] [--timeout SEC] [--route auto|local|server]
       speak [TEXT] --out FILE|- [--voice V] [--language L] [--speed X] [--format wav|pcm] [--timeout SEC] [--route auto|local|server]
       voices [--language L] [--format yaml|json]
+      transcribe FILE|- [--language L] [--format text|json] [--timeout SEC] [--route auto|local|server]
+      transcribe --list-languages [--format yaml|json]
       doctor [--format yaml|json]
       service install [--host H] [--port N] | uninstall | start | stop | status [--format yaml|json]
       serve [--host H] [--port N] [--max-body-kib K] [--max-audio-mib M] [--engine-timeout SEC]
@@ -40,13 +42,14 @@ func dispatch(_ args: [String]) async -> Int32 {
         case "languages": return try await LanguagesCommand.run(rest)
         case "speak":     return try await SpeakCommand.run(rest)
         case "voices":    return try await VoicesCommand.run(rest)
+        case "transcribe": return try await TranscribeCommand.run(rest)
         case "doctor":    return try await DoctorCommand.run(rest)
         case "serve":     return try await ServeCommand.run(rest)
         case "service":   return try await ServiceCommand.run(rest)
         case "help", "-h", "--help": printUsage(); return ExitCode.success.rawValue
         case "version", "--version": IO.emitText("maclang \(Version.current)\n"); return ExitCode.success.rawValue
         default:
-            IO.warn(CLIError("unknown command '\(sub)'", fix: "run `maclang --help`; commands: translate, detect, languages, speak, voices, doctor, serve, service",
+            IO.warn(CLIError("unknown command '\(sub)'", fix: "run `maclang --help`; commands: translate, detect, languages, speak, voices, transcribe, doctor, serve, service",
                              field: "command", received: sub).report)
             return ExitCode.usage.rawValue
         }

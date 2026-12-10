@@ -20,7 +20,8 @@ struct ServerClient: Sendable {
     /// Largest response read: a 4096-character wav is about 30 MiB.
     static let maxResponseBytes = 64 * 1024 * 1024
 
-    func request(method: String, path: String, body: Data?, timeout: TimeInterval) -> Result<HTTPResponse, ClientFailure> {
+    func request(method: String, path: String, body: Data?, contentType: String = "application/json",
+                 timeout: TimeInterval) -> Result<HTTPResponse, ClientFailure> {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM
@@ -29,7 +30,7 @@ struct ServerClient: Sendable {
         defer { freeaddrinfo(res) }
 
         let deadline = Date().addingTimeInterval(max(0.05, timeout))
-        let payload = HTTPRequestBuilder.build(method: method, path: path, host: host, body: body)
+        let payload = HTTPRequestBuilder.build(method: method, path: path, host: host, body: body, contentType: contentType)
         var lastFailure = ClientFailure.unreachable
         var cursor: UnsafeMutablePointer<addrinfo>? = first
         while let ai = cursor {

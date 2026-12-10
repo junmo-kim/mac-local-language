@@ -200,6 +200,80 @@ expect_eq "I-CLI-15 bad language exit" "$rc" "64"
 set +e; mock "$bin" voices --format text >/dev/null 2>&1; rc=$?; set -e
 expect_eq "I-CLI-15 bad format exit" "$rc" "64"
 
+# --- transcription (mock engine) ---
+make_wav() { python3 -I -c 'import sys,wave,struct; w=wave.open(sys.argv[1],"wb"); w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(b"".join(struct.pack("<h", (i%100)*50) for i in range(int(sys.argv[2])))); w.close()' "$1" "$2"; }
+make_wav "$MACLANG_HOME/t.wav" 16000
+make_wav "$MACLANG_HOME/empty.wav" 0
+printf 'this is not audio' >"$MACLANG_HOME/corrupt.bin"
+
+# I-CLI-17: transcribe prints the text and one newline; json is the HTTP body; stdin works with "-"
+set +e; mock "$bin" transcribe "$MACLANG_HOME/t.wav" --language ko >"$MACLANG_HOME/out" 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-17 exit" "$rc" "0"
+expect_eq "I-CLI-17 text" "$(cat "$MACLANG_HOME/out")" "[mock ko-KR] 16000 frames"
+expect_eq "I-CLI-17 one line" "$(wc -l <"$MACLANG_HOME/out" | tr -d ' ')" 1
+[[ ! -s "$MACLANG_HOME/err" ]] || fail "I-CLI-17 stderr not empty: $(cat "$MACLANG_HOME/err")"
+expect_eq "I-CLI-17 json" "$(mock "$bin" transcribe "$MACLANG_HOME/t.wav" --language ko --format json)" '{"text":"[mock ko-KR] 16000 frames"}'
+expect_eq "I-CLI-17 options before FILE" "$(mock "$bin" transcribe --language en --format text "$MACLANG_HOME/t.wav")" "[mock en-US] 16000 frames"
+expect_eq "I-CLI-17 stdin" "$(mock "$bin" transcribe - --language ko <"$MACLANG_HOME/t.wav")" "[mock ko-KR] 16000 frames"
+expect_eq "I-CLI-17 stdin json" "$(mock "$bin" transcribe - --language ko --format json <"$MACLANG_HOME/t.wav")" '{"text":"[mock ko-KR] 16000 frames"}'
+[[ -z "$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'maclang-*' -newer "$MACLANG_HOME/t.wav" 2>/dev/null)" ]] || fail "I-CLI-17 stdin left a temp directory"
+
+# I-CLI-18: errors carry a fix; usage 64, unavailable language 69, empty recording 65
+set +e; mock "$bin" transcribe >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-18 no FILE exit" "$rc" "64"
+grep -q '^field: FILE$' "$MACLANG_HOME/err" || fail "I-CLI-18 no FILE field: $(cat "$MACLANG_HOME/err")"
+expect_fix "$MACLANG_HOME/err" 'maclang transcribe'
+set +e; mock "$bin" transcribe "$MACLANG_HOME/nope.wav" --language ko >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-18 missing file exit" "$rc" "64"
+grep -q '^field: FILE$' "$MACLANG_HOME/err" || fail "I-CLI-18 missing file field: $(cat "$MACLANG_HOME/err")"
+grep -q "^received: $MACLANG_HOME/nope.wav\$" "$MACLANG_HOME/err" || fail "I-CLI-18 missing file received: $(cat "$MACLANG_HOME/err")"
+set +e; mock "$bin" transcribe "$MACLANG_HOME" --language ko >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-18 directory exit" "$rc" "64"
+set +e; mock "$bin" transcribe "$MACLANG_HOME/t.wav" "$MACLANG_HOME/t.wav" --language ko >/dev/null 2>&1; rc=$?; set -e
+expect_eq "I-CLI-18 two files exit" "$rc" "64"
+set +e; mock "$bin" transcribe "$MACLANG_HOME/t.wav" --language ja >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-18 not_installed exit" "$rc" "69"
+grep -q '(not_installed)' "$MACLANG_HOME/err" || fail "I-CLI-18 not_installed stderr: $(cat "$MACLANG_HOME/err")"
+expect_fix "$MACLANG_HOME/err" 'transcribe --list-languages'
+grep -q '^received: ja$' "$MACLANG_HOME/err" || fail "I-CLI-18 received echo"
+set +e; mock "$bin" transcribe "$MACLANG_HOME/t.wav" --language xx >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-18 unsupported exit" "$rc" "69"
+set +e; mock "$bin" transcribe "$MACLANG_HOME/t.wav" --language korean >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-18 malformed language exit" "$rc" "64"
+grep -q '(invalid_request)' "$MACLANG_HOME/err" || fail "I-CLI-18 malformed language code: $(cat "$MACLANG_HOME/err")"
+grep -q '^field: language$' "$MACLANG_HOME/err" || fail "I-CLI-18 malformed language field: $(cat "$MACLANG_HOME/err")"
+grep -q '^received: korean$' "$MACLANG_HOME/err" || fail "I-CLI-18 malformed language received: $(cat "$MACLANG_HOME/err")"
+expect_fix "$MACLANG_HOME/err" 'maclang transcribe --list-languages'
+set +e; mock "$bin" transcribe "$MACLANG_HOME/t.wav" --language ko --format yaml >/dev/null 2>&1; rc=$?; set -e
+expect_eq "I-CLI-18 bad format exit" "$rc" "64"
+set +e; mock "$bin" transcribe "$MACLANG_HOME/corrupt.bin" --language ko >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-18 corrupt exit" "$rc" "64"
+grep -q '^field: file$' "$MACLANG_HOME/err" || fail "I-CLI-18 corrupt field: $(cat "$MACLANG_HOME/err")"
+expect_fix "$MACLANG_HOME/err" 'WAV, AIFF, CAF, M4A/AAC, MP3 or FLAC'
+set +e; mock "$bin" transcribe "$MACLANG_HOME/empty.wav" --language ko >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-18 empty wav exit" "$rc" "65"
+grep -q '(no_audio)' "$MACLANG_HOME/err" || fail "I-CLI-18 empty wav stderr: $(cat "$MACLANG_HOME/err")"
+set +e; printf '' | mock "$bin" transcribe - --language ko >/dev/null 2>&1; rc=$?; set -e
+expect_eq "I-CLI-18 empty stdin exit" "$rc" "64"
+"$bin" transcribe --help | grep -q -- '--list-languages' || fail "I-CLI-18 transcribe --help"
+# I-CLI-18: --timeout defaults to 600 for transcription; a timeout names --timeout, not --engine-timeout
+"$bin" transcribe --help | grep -q -- '--timeout defaults to 600' || fail "I-CLI-18 transcribe --help default timeout"
+set +e; MACLANG_MOCK_DELAY_MS=3000 mock "$bin" transcribe "$MACLANG_HOME/t.wav" --language ko --route local --timeout 1 >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-18 timeout exit" "$rc" "75"
+grep -q '(timeout)' "$MACLANG_HOME/err" || fail "I-CLI-18 timeout stderr: $(cat "$MACLANG_HOME/err")"
+expect_fix "$MACLANG_HOME/err" 'raise `--timeout`'
+grep -q 'engine-timeout' "$MACLANG_HOME/err" && fail "I-CLI-18 timeout fix names --engine-timeout: $(cat "$MACLANG_HOME/err")"
+"$bin" --help | grep -q '^  transcribe ' || fail "I-CLI-18 usage lists transcribe"
+set +e; unknown=$("$bin" bogus 2>&1 >/dev/null); set -e
+[[ "$unknown" == *"speak, voices, transcribe"* ]] || fail "I-CLI-18 unknown command lists transcribe: $unknown"
+
+# I-CLI-19: --list-languages runs in-process and needs no FILE
+expect_eq "I-CLI-19 json" "$(mock "$bin" transcribe --list-languages --format json)" '{"installed":["en-US","ko-KR"],"supported":["en-US","ja-JP","ko-KR"]}'
+mock "$bin" transcribe --list-languages | grep -q '^installed:$' || fail "I-CLI-19 yaml: $(mock "$bin" transcribe --list-languages)"
+mock "$bin" transcribe --list-languages | grep -q -- '- ko-KR' || fail "I-CLI-19 yaml entries"
+set +e; mock "$bin" transcribe --list-languages --format text >/dev/null 2>&1; rc=$?; set -e
+expect_eq "I-CLI-19 text format exit" "$rc" "64"
+
 # --- server route (mock server on 19091, config.json points the CLI at it) ---
 lsof -nP -iTCP:$port -sTCP:LISTEN >/dev/null 2>&1 && fail "port $port is busy"
 printf '{"host":"127.0.0.1","port":%d}' "$port" >"$MACLANG_HOME/config.json"
@@ -254,6 +328,22 @@ expect_eq "I-CLI-16 server error exit" "$rc" "69"
 grep -q '^field: voice$' "$MACLANG_HOME/err" || fail "I-CLI-16 server field: $(cat "$MACLANG_HOME/err")"
 set +e; mock "$bin" speak "[[silent]]" --out - --voice Mocka --route server >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
 expect_eq "I-CLI-16 server no_audio exit" "$rc" "65"
+
+# I-CLI-20: --route server gives the same output and the same errors as the local route
+for fmt in text json; do
+  expect_eq "I-CLI-20 $fmt" "$(mock "$bin" transcribe "$MACLANG_HOME/t.wav" --language ko --format $fmt --route server)" \
+    "$(mock "$bin" transcribe "$MACLANG_HOME/t.wav" --language ko --format $fmt --route local)"
+done
+expect_eq "I-CLI-20 stdin" "$(mock "$bin" transcribe - --language en --route server <"$MACLANG_HOME/t.wav")" "[mock en-US] 16000 frames"
+set +e; mock "$bin" transcribe "$MACLANG_HOME/t.wav" --language ja --route server >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-20 server not_installed exit" "$rc" "69"
+grep -q '^field: language$' "$MACLANG_HOME/err" || fail "I-CLI-20 server field: $(cat "$MACLANG_HOME/err")"
+set +e; mock "$bin" transcribe "$MACLANG_HOME/empty.wav" --language ko --route server >/dev/null 2>&1; rc=$?; set -e
+expect_eq "I-CLI-20 server no_audio exit" "$rc" "65"
+set +e; mock "$bin" transcribe "$MACLANG_HOME/corrupt.bin" --language ko --route server >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-20 server corrupt exit" "$rc" "64"
+set +e; mock "$bin" transcribe "$MACLANG_HOME/nope.wav" --language ko --route server >/dev/null 2>&1; rc=$?; set -e
+expect_eq "I-CLI-20 missing file never reaches the server" "$rc" "64"
 
 # I-CLI-7: server error codes map to exit codes
 set +e; mock "$bin" translate "x" --from en --to xx --route server >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
