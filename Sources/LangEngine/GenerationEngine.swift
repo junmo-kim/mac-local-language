@@ -2,18 +2,36 @@
 import Foundation
 import LangCore
 
+/// Receives each piece of a streamed completion as it is generated. Throwing (the client went away)
+/// stops the generation.
+public typealias GenerationDeltaSink = @Sendable (String) async throws -> Void
+
 public protocol GenerationEngine: Sendable {
     /// One on-device completion. `instructions` are the system-level directions, `prompt` the user turn.
-    func generate(instructions: String?, prompt: String, temperature: Double?, maxTokens: Int?) async throws(EngineError) -> String
+    /// With `onDelta` the completion streams: every new piece goes to the sink as soon as the model
+    /// produces it, and the whole text is still returned at the end.
+    func generate(instructions: String?, prompt: String, temperature: Double?, maxTokens: Int?,
+                  onDelta: GenerationDeltaSink?) async throws(EngineError) -> String
 }
 
 extension GenerationEngine {
+    /// One completion without streaming.
+    public func generate(instructions: String?, prompt: String, temperature: Double?, maxTokens: Int?) async throws(EngineError) -> String {
+        try await generate(instructions: instructions, prompt: prompt, temperature: temperature, maxTokens: maxTokens, onDelta: nil)
+    }
+
     /// Build the prompt from a decoded chat request and generate. Shared by the CLI's local route and the server.
-    public func generate(_ request: ChatRequest) async throws(EngineError) -> String {
+    public func generate(_ request: ChatRequest, onDelta: GenerationDeltaSink? = nil) async throws(EngineError) -> String {
         let built = ChatPrompt.build(request.messages)
         return try await generate(instructions: built.instructions, prompt: built.prompt,
-                                  temperature: request.temperature, maxTokens: request.maxTokens)
+                                  temperature: request.temperature, maxTokens: request.maxTokens, onDelta: onDelta)
     }
+}
+
+/// A sink failure means the receiver is gone; generation stops like a cancelled call.
+func deliver(_ piece: String, to sink: GenerationDeltaSink) async throws(EngineError) {
+    do { try await sink(piece) }
+    catch { throw EngineError(.timeout, "generation cancelled: the receiver stopped reading") }
 }
 
 extension EngineFactory {

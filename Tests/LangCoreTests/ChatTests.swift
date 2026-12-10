@@ -69,9 +69,10 @@ struct ChatTests {
     @Test("U-GEN-1 unsupported options are rejected with the field and the received value")
     func options() {
         let base = #""messages":[{"role":"user","content":"x"}]"#
-        let stream = decodeError("{\(base),\"stream\":true}")
+        // v0.3 streams `"stream": true` (U-GEN-5); a non-boolean is still rejected.
+        let stream = decodeError("{\(base),\"stream\":1}")
         #expect(stream?.field == "stream")
-        #expect(stream?.fix == #"set "stream": false (maclang returns the whole completion)"#)
+        #expect(stream?.fix == #"send "stream": true for server-sent events or false for one JSON completion"#)
         let n = decodeError("{\(base),\"n\":2}")
         #expect(n?.field == "n")
         #expect(n?.received == "2")

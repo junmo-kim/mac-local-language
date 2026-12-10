@@ -20,8 +20,10 @@ struct ServerClient: Sendable {
     /// Largest response read: a 4096-character wav is about 30 MiB.
     static let maxResponseBytes = 64 * 1024 * 1024
 
+    /// `onRead` sees every chunk of the raw response (status line, headers and body) as it arrives, for
+    /// callers that show a streamed body while it is still being written.
     func request(method: String, path: String, body: Data?, contentType: String = "application/json",
-                 timeout: TimeInterval) -> Result<HTTPResponse, ClientFailure> {
+                 timeout: TimeInterval, onRead: ((Data) -> Void)? = nil) -> Result<HTTPResponse, ClientFailure> {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM
@@ -56,6 +58,7 @@ struct ServerClient: Sendable {
                 let n = read(fd, &buf, buf.count)
                 if n <= 0 { break }
                 data.append(contentsOf: buf[0..<n])
+                onRead?(Data(buf[0..<n]))
             }
             do { return .success(try HTTPResponseParser.parse(data)) }
             catch { return .failure(sent ? .dropped : (Date() >= deadline ? .timeout : .dropped)) }

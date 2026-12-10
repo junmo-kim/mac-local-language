@@ -23,10 +23,17 @@ public struct ChatRequest: Sendable, Equatable {
     public var messages: [ChatMessage]
     public var temperature: Double?
     public var maxTokens: Int?
-    public init(messages: [ChatMessage], temperature: Double? = nil, maxTokens: Int? = nil) {
+    /// `"stream": true`: answer with server-sent `chat.completion.chunk` events.
+    public var stream: Bool
+    /// `stream_options.include_usage`: end the stream with a usage chunk (counts are always 0).
+    public var includeUsage: Bool
+    public init(messages: [ChatMessage], temperature: Double? = nil, maxTokens: Int? = nil,
+                stream: Bool = false, includeUsage: Bool = false) {
         self.messages = messages
         self.temperature = temperature
         self.maxTokens = maxTokens
+        self.stream = stream
+        self.includeUsage = includeUsage
     }
 }
 
@@ -89,11 +96,24 @@ extension Wire {
                             field: "messages[\(lastIndex)].content")
         }
 
+        var stream = false
+        var includeUsage = false
         if let s = value("stream") {
             guard let b = bool(s) else {
-                throw LangError(.invalidRequest, "stream must be a boolean", fix: "send \"stream\": false (maclang returns the whole completion)", field: "stream", received: "\(s)")
+                throw LangError(.invalidRequest, "stream must be a boolean", fix: "send \"stream\": true for server-sent events or false for one JSON completion", field: "stream", received: "\(s)")
             }
-            if b { throw LangError(.invalidRequest, "streaming is not supported", fix: "set \"stream\": false (maclang returns the whole completion)", field: "stream", received: "true") }
+            stream = b
+        }
+        if stream, let options = value("stream_options") {
+            guard let o = options as? [String: Any] else {
+                throw LangError(.invalidRequest, "stream_options must be an object", fix: "send \"stream_options\":{\"include_usage\":true} or omit it", field: "stream_options", received: "\(options)")
+            }
+            if let raw = o["include_usage"], !(raw is NSNull) {
+                guard let b = bool(raw) else {
+                    throw LangError(.invalidRequest, "stream_options.include_usage must be a boolean", fix: "send \"stream_options\":{\"include_usage\":true} or omit it", field: "stream_options.include_usage", received: "\(raw)")
+                }
+                includeUsage = b
+            }
         }
         if let n = value("n") {
             guard let i = integer(n), i == 1 else {
@@ -127,7 +147,7 @@ extension Wire {
             maxTokens = i
             break
         }
-        return ChatRequest(messages: messages, temperature: temperature, maxTokens: maxTokens)
+        return ChatRequest(messages: messages, temperature: temperature, maxTokens: maxTokens, stream: stream, includeUsage: includeUsage)
     }
 
     private static func decodeChatMessage(_ item: Any, index i: Int) throws(LangError) -> ChatMessage {
@@ -197,6 +217,48 @@ extension Wire {
         ])
     }
 
+    /// What one streamed chunk carries.
+    public enum ChunkDelta: Sendable, Equatable {
+        /// The first chunk: the assistant role and empty content.
+        case role
+        case content(String)
+        /// The last choice chunk: an empty delta and `finish_reason` stop.
+        case stop
+    }
+
+    /// One `chat.completion.chunk` (fixed key order); `id` and `created` repeat on every chunk of a stream.
+    public static func chatChunk(id: String, created: Int, delta: ChunkDelta) -> YAMLValue {
+        let deltaValue: YAMLValue
+        var finish: YAMLValue = .null
+        switch delta {
+        case .role: deltaValue = .dict([("role", .string("assistant")), ("content", .string(""))])
+        case .content(let text): deltaValue = .dict([("content", .string(text))])
+        case .stop:
+            deltaValue = .dict([])
+            finish = .string("stop")
+        }
+        return chunkEnvelope(id: id, created: created, choices: .array([.dict([
+            ("index", .int(0)), ("delta", deltaValue), ("finish_reason", finish),
+        ])]))
+    }
+
+    /// The `stream_options.include_usage` chunk: no choices, zero counts.
+    public static func chatUsageChunk(id: String, created: Int) -> YAMLValue {
+        guard case .dict(var pairs) = chunkEnvelope(id: id, created: created, choices: .array([])) else { return .null }
+        pairs.append(("usage", .dict([("prompt_tokens", .int(0)), ("completion_tokens", .int(0)), ("total_tokens", .int(0))])))
+        return .dict(pairs)
+    }
+
+    private static func chunkEnvelope(id: String, created: Int, choices: YAMLValue) -> YAMLValue {
+        .dict([
+            ("id", .string(id)),
+            ("object", .string("chat.completion.chunk")),
+            ("created", .int(created)),
+            ("model", .string(chatModelID)),
+            ("choices", choices),
+        ])
+    }
+
     /// `GET /v1/models` body.
     public static var models: YAMLValue {
         .dict([("object", .string("list")), ("data", .array([.dict([
@@ -205,6 +267,32 @@ extension Wire {
     }
 
     // MARK: client-side decoding
+
+    /// One streamed event as the CLI sees it.
+    public enum StreamedEvent: Sendable, Equatable {
+        /// A chunk; `content` is its delta text, nil for the role, stop and usage chunks.
+        case chunk(content: String?)
+        /// An error event: the server's error body, to report like an error response.
+        case error(Data)
+        case done
+    }
+
+    /// Decode the data of one server-sent event of a chat completion stream.
+    public static func decodeStreamedEvent(_ data: String) throws(LangError) -> StreamedEvent {
+        if data == "[DONE]" { return .done }
+        guard let dict = (try? JSONSerialization.jsonObject(with: Data(data.utf8))) as? [String: Any] else {
+            throw LangError(.internalError, "malformed server event", fix: malformedResponseFix)
+        }
+        if dict["error"] != nil { return .error(Data(data.utf8)) }
+        guard let choices = dict["choices"] as? [[String: Any]] else {
+            throw LangError(.internalError, "malformed server event", fix: malformedResponseFix)
+        }
+        let delta = choices.first?["delta"] as? [String: Any]
+        let content = delta?["content"] as? String
+        return .chunk(content: content.flatMap { $0.isEmpty ? nil : $0 })
+    }
+
+    public static let malformedResponseFix = "the server answered with an unexpected body; compare `maclang --version` with the server version (`maclang service status`) and restart it with `maclang service stop && maclang service start`"
 
     /// `choices[0].message.content` of a server response.
     public static func decodeChatResponse(_ data: Data) throws(LangError) -> String {

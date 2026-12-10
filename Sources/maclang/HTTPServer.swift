@@ -346,7 +346,14 @@ extension HTTPServer {
             watchdog.stop()
             let path = req.path.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? req.path
             logLine = "\(req.method) \(path)"
-            result = await route(req, path: path, context: context)
+            switch await route(req, path: path, conn: conn, context: context) {
+            case .result(let r):
+                result = r
+            case .streamed(let outcome):
+                // The response already went out as server-sent events.
+                log("\(logLine) -> 200 \(outcome)")
+                return
+            }
         }
         log("\(logLine) -> \(result.status)" + (result.code.map { " \($0.rawValue)" } ?? ""))
         await sendHTTPResponse(conn, result: result)
@@ -374,6 +381,45 @@ extension HTTPServer {
         "/v1/chat/completions": "POST", "/v1/models": "GET",
     ]
     static let transcriptionPath = "/v1/audio/transcriptions"
+
+    /// A routed request: a response to send, or a stream that was already written to the connection
+    /// (`outcome` completes the log line: `stream`, `stream <code>`, `stream dropped`).
+    private enum Routed {
+        case result(HTTPResult)
+        case streamed(String)
+    }
+
+    private static func route(_ req: HTTPRequest, path: String, conn: NWConnection, context: ServerContext) async -> Routed {
+        if path == "/v1/chat/completions", req.method == "POST" {
+            do {
+                let request = try Wire.decodeChat(body: req.body, contentType: req.headers["content-type"])
+                if request.stream { return await streamChat(request, conn: conn, context: context) }
+            } catch {
+                return .result(errorResult(error))
+            }
+        }
+        return .result(await route(req, path: path, context: context))
+    }
+
+    /// Answer a `"stream": true` chat completion with server-sent events. The headers wait for the first
+    /// delta, so anything that fails before it (availability, queue timeout, a blocked prompt) is the
+    /// ordinary JSON error response; a failure after it becomes an error event and the stream ends
+    /// without `[DONE]`.
+    private static func streamChat(_ request: ChatRequest, conn: NWConnection, context: ServerContext) async -> Routed {
+        let writer = ChatStreamWriter(conn: conn, id: Wire.newChatCompletionID(), created: Int(Date().timeIntervalSince1970))
+        do {
+            _ = try await context.generationCall { engine in
+                try await engine.generate(request, onDelta: { piece in try await writer.send(delta: piece) })
+            }
+            return .streamed(await writer.finish(includeUsage: request.includeUsage) ? "stream" : "stream dropped")
+        } catch {
+            switch await writer.fail(error) {
+            case .notStarted: return .result(errorResult(error))
+            case .reported: return .streamed("stream \(error.code.rawValue)")
+            case .dropped: return .streamed("stream dropped")
+            }
+        }
+    }
 
     private static func route(_ req: HTTPRequest, path: String, context: ServerContext) async -> HTTPResult {
         let contentType = req.headers["content-type"]
@@ -551,6 +597,102 @@ extension HTTPServer {
 
         do { return .request(try HTTPParser.parse(buf)) }
         catch { return .reject(LangError(.invalidRequest, "malformed HTTP request", fix: "send a well-formed HTTP/1.1 request, e.g. `curl -s -d 'q=Hello&source=auto&target=ko' http://127.0.0.1:9091/translate`")) }
+    }
+
+    /// Writes one streamed chat completion. Every write is queued on the connection under a lock, so the
+    /// events keep their order even when a timeout reports an error while a delta is being sent, and
+    /// nothing is written after the stream was closed.
+    private final class ChatStreamWriter: Sendable {
+        private struct State { var started = false; var closed = false; var broken = false }
+        private let state = OSAllocatedUnfairLock(initialState: State())
+        private let conn: NWConnection
+        private let id: String
+        private let created: Int
+
+        enum Failure { case notStarted, reported, dropped }
+
+        init(conn: NWConnection, id: String, created: Int) {
+            self.conn = conn
+            self.id = id
+            self.created = created
+        }
+
+        private var head: Data {
+            Data(("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: \(SSE.contentType)\r\n"
+                  + "Cache-Control: no-cache\r\n\r\n").utf8)
+        }
+
+        private func event(_ delta: Wire.ChunkDelta) -> Data {
+            SSE.event(Wire.compactJSON(Wire.chatChunk(id: id, created: created, delta: delta)))
+        }
+
+        /// Queue the bytes `build` returns (nil: write nothing) and wait until they were handed to the
+        /// network. False when nothing was written or the connection failed.
+        private func write(_ build: (inout State) -> Data?) async -> Bool {
+            await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+                // Unchecked: `build` runs synchronously inside the lock and is not stored.
+                let queued = state.withLockUnchecked { s -> Bool in
+                    guard let data = build(&s) else { return false }
+                    conn.send(content: data, completion: .contentProcessed { [self] error in
+                        if error != nil { state.withLock { $0.broken = true } }
+                        c.resume(returning: error == nil)
+                    })
+                    return true
+                }
+                if !queued { c.resume(returning: false) }
+            }
+        }
+
+        /// One content delta (the headers and the role chunk go first). Throws when the client is gone.
+        func send(delta: String) async throws {
+            let ok = await write { s in
+                guard !s.closed, !s.broken else { return nil }
+                var out = Data()
+                if !s.started {
+                    s.started = true
+                    out.append(head)
+                    out.append(event(.role))
+                }
+                out.append(event(.content(delta)))
+                return out
+            }
+            if !ok { throw CancellationError() }
+        }
+
+        /// The stop chunk, the usage chunk when asked for, and `[DONE]`. False when the client was gone.
+        func finish(includeUsage: Bool) async -> Bool {
+            await write { s in
+                guard !s.closed, !s.broken else { return nil }
+                s.closed = true
+                var out = Data()
+                if !s.started {
+                    s.started = true
+                    out.append(head)
+                    out.append(event(.role))
+                }
+                out.append(event(.stop))
+                if includeUsage { out.append(SSE.event(Wire.compactJSON(Wire.chatUsageChunk(id: id, created: created)))) }
+                out.append(SSE.done)
+                return out
+            }
+        }
+
+        /// Close the stream after a failure: nothing was sent yet (the caller answers with JSON), the
+        /// error went out as an event, or the client was already gone.
+        func fail(_ error: LangError) async -> Failure {
+            let snapshot = state.withLock { s -> State in
+                let before = s
+                s.closed = true
+                return before
+            }
+            guard snapshot.started else { return .notStarted }
+            guard !snapshot.broken, !snapshot.closed else { return .dropped }
+            let body = SSE.event(Wire.compactJSON(Wire.errorBody(error)))
+            let ok = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+                conn.send(content: body, completion: .contentProcessed { error in c.resume(returning: error == nil) })
+            }
+            return ok ? .reported : .dropped
+        }
     }
 
     private static func sendInterim(_ conn: NWConnection) async {

@@ -383,4 +383,9 @@ public enum Wire {
     public static func jsonBody(_ value: YAMLValue) -> String {
         value.render(as: .json) + "\n"
     }
+
+    /// The same JSON without the trailing newline (one server-sent event's data).
+    public static func compactJSON(_ value: YAMLValue) -> String {
+        value.render(as: .json)
+    }
 }

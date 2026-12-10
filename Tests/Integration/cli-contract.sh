@@ -389,6 +389,26 @@ grep -q 'model_unavailable' "$MACLANG_HOME/err" && grep -q '1013' "$MACLANG_HOME
 set +e; mock "$bin" generate "x [[blocked]]" --route server >/dev/null 2>&1; rc=$?; set -e
 expect_eq "I-CLI-23 server blocked exit" "$rc" "65"
 
+# I-CLI-24: generate --stream prints the pieces as they come (local and server routes give the same text),
+# refuses --format json, and a failure after the first piece keeps that piece on stdout and exits with the code
+expect_eq "I-CLI-24 local" "$(mock "$bin" generate "hi there" --instructions "be brief" --stream --route local)" "[mock] (be brief) hi there"
+expect_eq "I-CLI-24 server" "$(mock "$bin" generate "hi there" --instructions "be brief" --stream --route server)" "[mock] (be brief) hi there"
+expect_eq "I-CLI-24 one newline" "$(mock "$bin" generate "hi" --stream --route server | od -An -c | tr -d ' ')" '[mock]hi\n'
+timeline=$(MACLANG_MOCK_DELAY_MS=1000 MACLANG_ENGINE=mock "$bin" generate "a b c d e" --stream --route local | perl -MTime::HiRes=time -e '$t=time; $|=1; my $first; while (sysread(STDIN, my $b, 4096)) { $first //= time } printf "%d\n", (time-$first)*1000')
+(( timeline >= 400 )) || fail "I-CLI-24 the first piece came only ${timeline}ms before the end"
+set +e; mock "$bin" generate "hi" --stream --format json >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-24 json exit" "$rc" 64
+grep -q '^field: --stream$' "$MACLANG_HOME/err" || fail "I-CLI-24 json field: $(cat "$MACLANG_HOME/err")"
+expect_fix "$MACLANG_HOME/err" 'drop --stream'
+for r in local server; do
+  set +e; out=$(mock "$bin" generate "x [[midfail]]" --stream --route $r 2>"$MACLANG_HOME/err"); rc=$?; set -e
+  expect_eq "I-CLI-24 midfail $r exit" "$rc" 65
+  expect_eq "I-CLI-24 midfail $r stdout" "$out" "[mock] "
+  grep -q 'content_blocked' "$MACLANG_HOME/err" || fail "I-CLI-24 midfail $r stderr: $(cat "$MACLANG_HOME/err")"
+  set +e; mock "$bin" generate "x [[blocked]]" --stream --route $r >/dev/null 2>&1; rc=$?; set -e
+  expect_eq "I-CLI-24 blocked $r exit" "$rc" 65
+done
+
 # I-CLI-7: server error codes map to exit codes
 set +e; mock "$bin" translate "x" --from en --to xx --route server >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
 expect_eq "I-CLI-7 exit" "$rc" "69"

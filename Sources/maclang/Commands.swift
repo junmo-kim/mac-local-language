@@ -2,6 +2,7 @@ import Foundation
 import LangCore
 import LangEngine
 import Darwin
+import Synchronization
 
 // MARK: - shared helpers
 
@@ -117,6 +118,54 @@ enum Forward {
     /// One round trip to the server, starting it if needed. `timeout` bounds the whole call: the
     /// health probe, bundle build, server start-up wait and the request itself.
     static func call(method: String, path: String, body: Data?, contentType: String = "application/json", timeout: Double) throws -> HTTPResponse {
+        try call(method: method, path: path, body: body, contentType: contentType, timeout: timeout, onRead: nil)
+    }
+
+    /// A streamed chat completion: `onDelta` gets each piece of text while the server is still generating.
+    /// An error event after the first piece is thrown like an error response.
+    static func streamChat(body: Data, timeout: Double, onDelta: @escaping (String) -> Void) throws {
+        var head = Data()
+        var streaming: Bool?
+        var decoder = SSEDecoder()
+        var done = false
+        var eventError: Error?
+        let response = try call(method: "POST", path: "/v1/chat/completions", body: body, contentType: "application/json", timeout: timeout) { chunk in
+            guard eventError == nil, !done else { return }
+            var bytes = chunk
+            if streaming == nil {
+                head.append(chunk)
+                guard let parsed = try? HTTPResponseParser.parse(head) else { return }
+                streaming = parsed.status == 200 && (parsed.headers["content-type"] ?? "").hasPrefix("text/event-stream")
+                bytes = parsed.body
+            }
+            guard streaming == true else { return }
+            for data in decoder.feed(bytes) {
+                do throws(LangError) {
+                    switch try Wire.decodeStreamedEvent(data) {
+                    case .chunk(let content): if let content { onDelta(content) }
+                    case .done: done = true
+                    case .error(let body):
+                        let status = Wire.decodeError(body).code.flatMap { ErrorCode(rawValue: $0) }?.httpStatus ?? 500
+                        eventError = CLIError(serverStatus: status, body: body)
+                    }
+                } catch {
+                    eventError = CLIError(error)
+                }
+                if eventError != nil || done { return }
+            }
+        }
+        if let eventError { throw eventError }
+        guard (response.headers["content-type"] ?? "").hasPrefix("text/event-stream") else {
+            throw CLIError(LangError(.internalError, "the server did not stream the completion", fix: Wire.malformedResponseFix))
+        }
+        guard done else {
+            throw CLIError("the server closed the stream before it was complete", code: .sessionUnavailable,
+                           fix: "retry; check `maclang service status` and the server log (\(currentPaths().serverLog.path))")
+        }
+    }
+
+    private static func call(method: String, path: String, body: Data?, contentType: String, timeout: Double,
+                             onRead: ((Data) -> Void)?) throws -> HTTPResponse {
         let deadline = Date().addingTimeInterval(timeout)
         let paths = currentPaths()
         let config = try loadConfig(paths)
@@ -140,7 +189,8 @@ enum Forward {
         if let warning = Version.mismatchWarning(server: info.version, cli: Version.current) {
             IO.warn(warning)
         }
-        let result = client.request(method: method, path: path, body: body, contentType: contentType, timeout: deadline.timeIntervalSinceNow)
+        let result = client.request(method: method, path: path, body: body, contentType: contentType,
+                                    timeout: deadline.timeIntervalSinceNow, onRead: onRead)
         switch result {
         case .success(let response):
             guard response.status == 200 else { throw CLIError(serverStatus: response.status, body: response.body) }
@@ -569,21 +619,28 @@ enum DoctorCommand {
 
 enum GenerateCommand {
     static let help = """
-    maclang generate [PROMPT] [--instructions TEXT] [--temperature T] [--max-tokens N]
+    maclang generate [PROMPT] [--instructions TEXT] [--temperature T] [--max-tokens N] [--stream]
                      [--format text|json] [--timeout SEC] [--route auto|local|server]
 
     Generate text from PROMPT (or stdin when PROMPT is omitted) with the on-device language model.
     --instructions sets system-level directions, --temperature takes 0 to 2, --max-tokens 1 to 8192
-    (the context holds prompt plus response). --format json prints an OpenAI chat completion, like the
-    HTTP endpoint (token counts in usage are always 0). --timeout defaults to 120: the first call after
-    a cold start loads the model and can take about 45 seconds.
+    (the context holds prompt plus response). --stream prints the text piece by piece as the model
+    produces it (text only, not with --format json). --format json prints an OpenAI chat completion,
+    like the HTTP endpoint (token counts in usage are always 0). --timeout defaults to 120: the first
+    call after a cold start loads the model and can take about 45 seconds.
     Outside a GUI login session the request is forwarded to the login-session server (--route).
     """
 
     static func run(_ rest: [String]) async throws -> Int32 {
-        let args = ArgParser.parse(rest, booleanFlags: ["help"])
+        let args = ArgParser.parse(rest, booleanFlags: ["help", "stream"])
         if wantsHelp(args) { IO.emitText(help + "\n"); return 0 }
         let format = try resolveFormat(args, default: .text, allowed: [.text, .json])
+        let stream = args.flag("stream")
+        if stream, format == .json {
+            throw CLIError("--stream prints text and cannot be combined with --format json",
+                           fix: "drop --stream to print the whole chat completion as JSON, or drop --format json to stream text",
+                           field: "--stream")
+        }
         let instructions = try optString(args, "instructions")
         let temperature = try temperatureOption(args)
         let maxTokens = try maxTokensOption(args)
@@ -594,7 +651,8 @@ enum GenerateCommand {
         var messages: [ChatMessage] = []
         if let instructions { messages.append(ChatMessage(role: .system, content: instructions)) }
         messages.append(ChatMessage(role: .user, content: prompt))
-        let request = ChatRequest(messages: messages, temperature: temperature, maxTokens: maxTokens)
+        let request = ChatRequest(messages: messages, temperature: temperature, maxTokens: maxTokens, stream: stream)
+        if stream { return try await streamGenerate(request, route: route, timeout: timeout) }
 
         let content: String
         var serverBody: Data?
@@ -603,10 +661,7 @@ enum GenerateCommand {
             do { content = try await withTimeout(seconds: timeout) { try await engine.generate(request) } }
             catch { throw CLIError(error) }
         } else {
-            var payload: [String: Any] = ["messages": messages.map { ["role": $0.role.rawValue, "content": $0.content] }]
-            if let temperature { payload["temperature"] = temperature }
-            if let maxTokens { payload["max_tokens"] = maxTokens }
-            let body = try JSONSerialization.data(withJSONObject: payload)
+            let body = try JSONSerialization.data(withJSONObject: payload(request))
             let response = try Forward.call(method: "POST", path: "/v1/chat/completions", body: body, timeout: timeout)
             do { content = try Wire.decodeChatResponse(response.body) } catch { throw CLIError(error) }
             serverBody = response.body
@@ -624,6 +679,49 @@ enum GenerateCommand {
             IO.emitText(content + "\n")
         }
         return 0
+    }
+
+    /// `--stream`: every piece goes to stdout as soon as it arrives, then one newline. A failure after
+    /// some output still ends the line before the error is reported.
+    private static func streamGenerate(_ request: ChatRequest, route: Route, timeout: Double) async throws -> Int32 {
+        let printed = Printed()
+        do {
+            if route == .local {
+                let engine = EngineFactory.makeGeneration(env: environment)
+                do {
+                    _ = try await withTimeout(seconds: timeout) {
+                        try await engine.generate(request, onDelta: { piece in printed.emit(piece) })
+                    }
+                } catch { throw CLIError(error) }
+            } else {
+                let body = try JSONSerialization.data(withJSONObject: payload(request))
+                try Forward.streamChat(body: body, timeout: timeout) { piece in printed.emit(piece) }
+            }
+        } catch {
+            if printed.any { IO.emitText("\n") }
+            throw error
+        }
+        IO.emitText("\n")
+        return 0
+    }
+
+    /// The JSON body the server route sends.
+    private static func payload(_ request: ChatRequest) -> [String: Any] {
+        var payload: [String: Any] = ["messages": request.messages.map { ["role": $0.role.rawValue, "content": $0.content] }]
+        if let temperature = request.temperature { payload["temperature"] = temperature }
+        if let maxTokens = request.maxTokens { payload["max_tokens"] = maxTokens }
+        if request.stream { payload["stream"] = true }
+        return payload
+    }
+
+    /// Whether anything reached stdout yet (written from the engine's task).
+    private final class Printed: Sendable {
+        private let state = Mutex(false)
+        var any: Bool { state.withLock { $0 } }
+        func emit(_ piece: String) {
+            state.withLock { $0 = true }
+            IO.emitText(piece)
+        }
     }
 
     private static func temperatureOption(_ args: ParsedArgs) throws -> Double? {

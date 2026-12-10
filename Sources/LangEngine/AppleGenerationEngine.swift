@@ -10,12 +10,24 @@ import LangCore
 public struct AppleGenerationEngine: GenerationEngine {
     public init() {}
 
-    public func generate(instructions: String?, prompt: String, temperature: Double?, maxTokens: Int?) async throws(EngineError) -> String {
+    public func generate(instructions: String?, prompt: String, temperature: Double?, maxTokens: Int?,
+                         onDelta: GenerationDeltaSink?) async throws(EngineError) -> String {
         if let unavailable = Self.availabilityError() { throw unavailable }
         do {
             let session = LanguageModelSession(model: .default, tools: [], instructions: instructions)
             let options = GenerationOptions(temperature: temperature, maximumResponseTokens: maxTokens)
-            return try await session.respond(to: prompt, options: options).content
+            guard let onDelta else {
+                return try await session.respond(to: prompt, options: options).content
+            }
+            // Snapshots are cumulative: send only what each one adds.
+            var sent = ""
+            for try await snapshot in session.streamResponse(to: prompt, options: options) {
+                let text = snapshot.content
+                guard let delta = StreamDelta.next(sent: sent, snapshot: text) else { continue }
+                try await deliver(delta, to: onDelta)
+                sent = text
+            }
+            return sent
         } catch {
             throw Self.mapError(error)
         }

@@ -304,9 +304,10 @@ expect_eq "I-SRV-25 models status" "$(status_of "$r")" 200
 expect_eq "I-SRV-25 models body" "$(body_of "$r")" '{"object":"list","data":[{"id":"apple-on-device","object":"model","created":0,"owned_by":"apple"}]}'
 
 # I-SRV-26: errors are JSON with the standard shape
-r=$(chatreq -d '{"messages":[{"role":"user","content":"hi"}],"stream":true}' "$chat")
+# (v0.3 streams "stream": true, see I-SRV-30; a non-boolean stream is still a 400)
+r=$(chatreq -d '{"messages":[{"role":"user","content":"hi"}],"stream":"yes"}' "$chat")
 expect_eq "I-SRV-26 stream status" "$(status_of "$r")" 400
-expect_eq "I-SRV-26 stream body" "$(json_get '[d["code"], d["field"], d["received"], d["fix"]]' <<<"$(body_of "$r")")" "['invalid_request', 'stream', 'true', 'set \"stream\": false (maclang returns the whole completion)']"
+expect_eq "I-SRV-26 stream body" "$(json_get '[d["code"], d["field"], d["received"]]' <<<"$(body_of "$r")")" "['invalid_request', 'stream', 'yes']"
 r=$(chatreq -d '{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}' "$chat")
 expect_eq "I-SRV-26 image" "$(json_get '[d["code"], d["field"], "macvis ask" in d["fix"]]' <<<"$(body_of "$r")")" "['invalid_request', 'messages[0].content', True]"
 r=$(chatreq -d '{"messages":[{"role":"user","content":"x [[blocked]]"}]}' "$chat")
@@ -332,6 +333,62 @@ grep -q 'POST /v1/chat/completions -> 422 content_blocked' "$work/server.log" ||
 grep -q 'POST /v1/chat/completions -> 503 model_unavailable' "$work/server.log" || fail "I-SRV-26 unavailable log line missing"
 grep -q 'GET /v1/models -> 200' "$work/server.log" || fail "I-SRV-26 models log line missing"
 if grep -q -e 'be brief' -e 'Conversation so far' -e 'mock\]' "$work/server.log"; then fail "I-SRV-26 the server log contains prompt or completion text"; fi
+
+# Server-sent events: the data of each event with the milliseconds since the stream began (curl -N output on stdin).
+sse_events() {
+  python3 -I -c '
+import json, sys, time
+t0 = time.monotonic(); events = []; lines = []
+for raw in sys.stdin.buffer:
+    line = raw.decode().rstrip("\r\n")
+    if line == "":
+        if lines:
+            events.append({"data": "\n".join(lines), "ms": round((time.monotonic() - t0) * 1000)})
+        lines = []
+    elif line.startswith("data:"):
+        v = line[5:]
+        lines.append(v[1:] if v.startswith(" ") else v)
+print(json.dumps(events, ensure_ascii=False))'
+}
+chunks() { python3 -I -c 'import json,sys; print(json.dumps([json.loads(e["data"]) for e in json.load(sys.stdin) if e["data"] != "[DONE]"], ensure_ascii=False))'; }
+streamreq() { curl -sN --max-time 20 -H 'Content-Type: application/json' "$@"; }
+
+# I-SRV-30: "stream": true answers with chat.completion.chunk events and data: [DONE]; the deltas join to the
+# non-streamed content; include_usage adds a usage chunk; stream_options must be well formed
+streamreq -D "$work/hdr" -d '{"model":"gpt-4o","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi there"}],"stream":true}' "$chat" | sse_events >"$work/s30.json"
+expect_eq "I-SRV-30 status line" "$(head -n 1 "$work/hdr" | tr -d '\r')" "HTTP/1.1 200 OK"
+expect_eq "I-SRV-30 content-type" "$(header_of "$work/hdr" Content-Type)" "text/event-stream; charset=utf-8"
+expect_eq "I-SRV-30 cache-control" "$(header_of "$work/hdr" Cache-Control)" "no-cache"
+expect_eq "I-SRV-30 no content-length" "$(grep -ci '^content-length:' "$work/hdr" || true)" 0
+expect_eq "I-SRV-30 done last" "$(json_get 'd[-1]["data"]' <"$work/s30.json")" "[DONE]"
+chunks <"$work/s30.json" >"$work/s30.chunks"
+expect_eq "I-SRV-30 role first" "$(json_get 'd[0]["choices"]' <"$work/s30.chunks")" "[{'index': 0, 'delta': {'role': 'assistant', 'content': ''}, 'finish_reason': None}]"
+expect_eq "I-SRV-30 deltas join" "$(json_get '"".join(c["choices"][0]["delta"].get("content", "") for c in d)' <"$work/s30.chunks")" "[mock] (be brief) hi there"
+expect_eq "I-SRV-30 delta count" "$(json_get 'sum(1 for c in d if c["choices"][0]["delta"].get("content"))' <"$work/s30.chunks")" 5
+expect_eq "I-SRV-30 stop last" "$(json_get 'd[-1]["choices"]' <"$work/s30.chunks")" "[{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]"
+expect_eq "I-SRV-30 envelope" "$(json_get '[len({c["id"] for c in d}), len({c["created"] for c in d}), {c["object"] for c in d}, {c["model"] for c in d}, list(d[1])]' <"$work/s30.chunks")" "[1, 1, {'chat.completion.chunk'}, {'apple-on-device'}, ['id', 'object', 'created', 'model', 'choices']]"
+expect_eq "I-SRV-30 id" "$(json_get '__import__("re").fullmatch(r"chatcmpl-[0-9a-f]{32}", d[0]["id"]) is not None' <"$work/s30.chunks")" True
+streamreq -d '{"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}' "$chat" | sse_events >"$work/s30u.json"
+chunks <"$work/s30u.json" >"$work/s30u.chunks"
+expect_eq "I-SRV-30 usage chunk" "$(json_get '[d[-1]["choices"], d[-1]["usage"], d[-2]["choices"][0]["finish_reason"]]' <"$work/s30u.chunks")" "[[], {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0}, 'stop']"
+expect_eq "I-SRV-30 usage then done" "$(json_get 'd[-1]["data"]' <"$work/s30u.json")" "[DONE]"
+r=$(chatreq -d '{"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":1}}' "$chat")
+expect_eq "I-SRV-30 bad stream_options" "$(status_of "$r") $(json_get '[d["code"], d["field"]]' <<<"$(body_of "$r")")" "400 ['invalid_request', 'stream_options.include_usage']"
+# the non-streamed answer is unchanged
+r=$(chatreq -d '{"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi there"}],"stream":false}' "$chat")
+expect_eq "I-SRV-30 non-streamed content" "$(json_get 'd["choices"][0]["message"]["content"]' <<<"$(body_of "$r")")" "[mock] (be brief) hi there"
+
+# I-SRV-31 (fast part): a failure before the first delta is the usual JSON error; after it, an error event and no [DONE]
+r=$(chatreq -d '{"messages":[{"role":"user","content":"x [[blocked]]"}],"stream":true}' "$chat")
+expect_eq "I-SRV-31 blocked before output" "$(status_of "$r") $(json_get 'd["code"]' <<<"$(body_of "$r")")" "422 content_blocked"
+r=$(chatreq -d '{"messages":[{"role":"user","content":"[[unavailable]]"}],"stream":true}' "$chat")
+expect_eq "I-SRV-31 unavailable before output" "$(status_of "$r") $(json_get 'd["code"]' <<<"$(body_of "$r")")" "503 model_unavailable"
+streamreq -D "$work/hdr" -d '{"messages":[{"role":"user","content":"x [[midfail]]"}],"stream":true}' "$chat" | sse_events >"$work/s31.json"
+expect_eq "I-SRV-31 midfail status" "$(head -n 1 "$work/hdr" | tr -d '\r')" "HTTP/1.1 200 OK"
+expect_eq "I-SRV-31 midfail events" "$(json_get '[json.loads(d[1]["data"])["choices"][0]["delta"], json.loads(d[-1]["data"])["code"], "error" in json.loads(d[-1]["data"]), len(d)]' <"$work/s31.json")" "[{'content': '[mock] '}, 'content_blocked', True, 3]"
+grep -q 'POST /v1/chat/completions -> 200 stream$' "$work/server.log" || fail "I-SRV-31 stream log line missing"
+grep -q 'POST /v1/chat/completions -> 200 stream content_blocked' "$work/server.log" || fail "I-SRV-31 mid-stream error log line missing"
+if grep -q -e 'hi there' -e 'mock\]' -e 'midfail' "$work/server.log"; then fail "I-SRV-31 the server log contains prompt or completion text"; fi
 
 # --- transcription (mock engine) ---
 make_wav() { python3 -I -c 'import sys,wave,struct; w=wave.open(sys.argv[1],"wb"); w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(b"".join(struct.pack("<h", (i%100)*50) for i in range(int(sys.argv[2])))); w.close()' "$1" "$2"; }
@@ -706,6 +763,35 @@ grep -q -- '? -> dropped (idle)' "$work/idle.log" || fail "I-SRV-29 drop not log
 if grep -q 'sekrit-path-xyz' "$work/idle.log"; then fail "I-SRV-29 log leaked request data"; fi
 expect_eq "I-SRV-29 one drop logged" "$(grep -c 'dropped (idle)' "$work/idle.log")" 1
 kill -TERM "$idle_pid"; wait "$idle_pid" 2>/dev/null || true
+
+# I-SRV-31 (timed part): with the mock spreading its delay over its pieces, the first delta arrives long before
+# [DONE]; --generate-timeout bounds a stream before (504 JSON) and after its first delta (timeout event);
+# a client that goes away is logged as dropped
+export MACLANG_MOCK_DELAY_MS=3000   # "hi": 2 pieces, 1500 ms each; 11 pieces: 272 ms each
+server_args="--generate-timeout 1"
+start_server "$work/stream-timing.log"
+st_pid=$started_pid
+server_args=""
+unset MACLANG_MOCK_DELAY_MS
+r=$(chatreq -d '{"messages":[{"role":"user","content":"hi"}],"stream":true}' "$chat")
+expect_eq "I-SRV-31 timeout before output" "$(status_of "$r") $(json_get 'd["code"]' <<<"$(body_of "$r")")" "504 timeout"
+streamreq -d '{"messages":[{"role":"user","content":"a b c d e f g h i j"}],"stream":true}' "$chat" | sse_events >"$work/s31t.json"
+expect_eq "I-SRV-31 timeout after output" "$(json_get '[json.loads(d[-1]["data"])["code"], any(e["data"] == "[DONE]" for e in d), len(d) >= 3]' <"$work/s31t.json")" "['timeout', False, True]"
+grep -q 'POST /v1/chat/completions -> 200 stream timeout' "$work/stream-timing.log" || fail "I-SRV-31 timeout log line: $(cat "$work/stream-timing.log")"
+kill -TERM "$st_pid"; wait "$st_pid" 2>/dev/null || true
+export MACLANG_MOCK_DELAY_MS=1500
+start_server "$work/stream-spread.log"
+ss_pid=$started_pid
+unset MACLANG_MOCK_DELAY_MS
+streamreq -d '{"messages":[{"role":"user","content":"a b c d e"}],"stream":true}' "$chat" | sse_events >"$work/s31s.json"
+spread=$(json_get 'd[-1]["ms"] - next(e["ms"] for e in d if e["data"] != "[DONE]" and json.loads(e["data"])["choices"] and json.loads(e["data"])["choices"][0]["delta"].get("content"))' <"$work/s31s.json")
+(( spread >= 500 )) || fail "I-SRV-31 first delta only ${spread}ms before [DONE]: $(cat "$work/s31s.json")"
+# a client that stops reading: curl gives up after 0.5 s of a 1.5 s stream
+curl -sN --max-time 0.5 -o /dev/null -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":"a b c d e"}],"stream":true}' "$chat" || true
+for _ in $(seq 1 40); do grep -q 'POST /v1/chat/completions -> 200 stream dropped' "$work/stream-spread.log" && break; sleep 0.1; done
+grep -q 'POST /v1/chat/completions -> 200 stream dropped' "$work/stream-spread.log" || fail "I-SRV-31 dropped client not logged: $(cat "$work/stream-spread.log")"
+kill -TERM "$ss_pid"; wait "$ss_pid" 2>/dev/null || true
+echo "I-SRV-31 first delta ${spread}ms before [DONE]"
 
 # I-SRV-10: another program holds the port -> exit 1
 holder_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
