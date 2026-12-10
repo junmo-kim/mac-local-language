@@ -345,6 +345,50 @@ expect_eq "I-CLI-20 server corrupt exit" "$rc" "64"
 set +e; mock "$bin" transcribe "$MACLANG_HOME/nope.wav" --language ko --route server >/dev/null 2>&1; rc=$?; set -e
 expect_eq "I-CLI-20 missing file never reaches the server" "$rc" "64"
 
+# I-CLI-21: generate prints the completion; PROMPT or stdin; json is the OpenAI completion body
+expect_eq "I-CLI-21 text" "$(mock "$bin" generate "hi" --instructions "be brief")" "[mock] (be brief) hi"
+expect_eq "I-CLI-21 no instructions" "$(mock "$bin" generate "hi")" "[mock] hi"
+expect_eq "I-CLI-21 stdin" "$(printf 'from stdin\n' | mock "$bin" generate --instructions "s")" "[mock] (s) from stdin"
+expect_eq "I-CLI-21 text ends with one newline" "$(mock "$bin" generate "hi" | od -An -c | tr -d ' ')" '[mock]hi\n'
+j=$(mock "$bin" generate "hi" --instructions "be brief" --format json --temperature 0.5 --max-tokens 20)
+expect_eq "I-CLI-21 json keys" "$(python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(list(d), d["choices"][0]["message"]["content"], d["choices"][0]["finish_reason"], d["model"])' <<<"$j")" "['id', 'object', 'created', 'model', 'choices', 'usage'] [mock] (be brief) hi stop apple-on-device"
+expect_eq "I-CLI-21 json id" "$(python3 -I -c 'import json,re,sys; print(re.fullmatch(r"chatcmpl-[0-9a-f]{32}", json.load(sys.stdin)["id"]) is not None)' <<<"$j")" True
+
+# I-CLI-22: option errors and framework failures map to exit codes with a fix
+for bad in "--temperature 3" "--temperature -1" "--temperature abc" "--max-tokens 0" "--max-tokens 8193" "--max-tokens 1.5" "--format yaml" "--route nowhere" "--timeout 0"; do
+  set +e; mock "$bin" generate "hi" $bad >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+  expect_eq "I-CLI-22 [$bad] exit" "$rc" "64"
+  grep -q '^fix: ' "$MACLANG_HOME/err" || fail "I-CLI-22 [$bad] fix missing: $(cat "$MACLANG_HOME/err")"
+done
+set +e; mock "$bin" generate "hi" --temperature 3 >/dev/null 2>"$MACLANG_HOME/err"; set -e
+grep -q '^field: --temperature$' "$MACLANG_HOME/err" || fail "I-CLI-22 temperature field: $(cat "$MACLANG_HOME/err")"
+grep -q '^received: 3$' "$MACLANG_HOME/err" || fail "I-CLI-22 temperature received"
+set +e; mock "$bin" generate "hi" --max-tokens 0 >/dev/null 2>"$MACLANG_HOME/err"; set -e
+grep -q '^field: --max-tokens$' "$MACLANG_HOME/err" || fail "I-CLI-22 max-tokens field: $(cat "$MACLANG_HOME/err")"
+for input in "" "   " $'\n'; do
+  set +e; printf '%s' "$input" | mock "$bin" generate >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+  expect_eq "I-CLI-22 empty stdin [$input]" "$rc" "64"
+done
+expect_fix "$MACLANG_HOME/err" 'maclang generate'
+set +e; mock "$bin" generate "[[unavailable]]" >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-22 unavailable exit" "$rc" "75"
+grep -q 'model_unavailable' "$MACLANG_HOME/err" || fail "I-CLI-22 unavailable stderr: $(cat "$MACLANG_HOME/err")"
+grep -q '1013' "$MACLANG_HOME/err" || fail "I-CLI-22 unavailable keeps the origin code"
+expect_fix "$MACLANG_HOME/err" 'maclang doctor'
+set +e; mock "$bin" generate "x [[blocked]]" >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-22 blocked exit" "$rc" "65"
+grep -q 'content_blocked' "$MACLANG_HOME/err" || fail "I-CLI-22 blocked stderr"
+
+# I-CLI-23: --route server gives the same output and the same errors as the local route
+expect_eq "I-CLI-23 text" "$(mock "$bin" generate "hi" --instructions "be brief" --route server)" "$(mock "$bin" generate "hi" --instructions "be brief" --route local)"
+expect_eq "I-CLI-23 stdin" "$(printf 'a\nb\n' | mock "$bin" generate --route server)" "$(printf 'a\nb\n' | mock "$bin" generate --route local)"
+expect_eq "I-CLI-23 json shape" "$(mock "$bin" generate "hi" --format json --route server | python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(list(d), d["choices"][0]["message"]["content"])')" "['id', 'object', 'created', 'model', 'choices', 'usage'] [mock] hi"
+set +e; mock "$bin" generate "[[unavailable]]" --route server >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
+expect_eq "I-CLI-23 server unavailable exit" "$rc" "75"
+grep -q 'model_unavailable' "$MACLANG_HOME/err" && grep -q '1013' "$MACLANG_HOME/err" || fail "I-CLI-23 server unavailable stderr: $(cat "$MACLANG_HOME/err")"
+set +e; mock "$bin" generate "x [[blocked]]" --route server >/dev/null 2>&1; rc=$?; set -e
+expect_eq "I-CLI-23 server blocked exit" "$rc" "65"
+
 # I-CLI-7: server error codes map to exit codes
 set +e; mock "$bin" translate "x" --from en --to xx --route server >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
 expect_eq "I-CLI-7 exit" "$rc" "69"

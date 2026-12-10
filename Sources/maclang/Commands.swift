@@ -13,6 +13,7 @@ private struct TextExamples {
     let piped: String
     static let translate = TextExamples(quoted: "maclang translate \"Hello world\" --to ko", piped: "echo Hello | maclang translate --to ko")
     static let speak = TextExamples(quoted: "maclang speak \"Hello world\" --out speech.wav", piped: "echo Hello | maclang speak --out speech.wav")
+    static let generate = TextExamples(quoted: "maclang generate \"Hello world\"", piped: "echo Hello | maclang generate")
 }
 
 private func readText(_ args: ParsedArgs, examples: TextExamples = .translate) throws -> String {
@@ -561,6 +562,87 @@ enum DoctorCommand {
         }
         IO.emitText(render(.dict(pairs), as: format))
         return 0
+    }
+}
+
+// MARK: - generate
+
+enum GenerateCommand {
+    static let help = """
+    maclang generate [PROMPT] [--instructions TEXT] [--temperature T] [--max-tokens N]
+                     [--format text|json] [--timeout SEC] [--route auto|local|server]
+
+    Generate text from PROMPT (or stdin when PROMPT is omitted) with the on-device language model.
+    --instructions sets system-level directions, --temperature takes 0 to 2, --max-tokens 1 to 8192
+    (the context holds prompt plus response). --format json prints an OpenAI chat completion, like the
+    HTTP endpoint (token counts in usage are always 0). --timeout defaults to 120: the first call after
+    a cold start loads the model and can take about 45 seconds.
+    Outside a GUI login session the request is forwarded to the login-session server (--route).
+    """
+
+    static func run(_ rest: [String]) async throws -> Int32 {
+        let args = ArgParser.parse(rest, booleanFlags: ["help"])
+        if wantsHelp(args) { IO.emitText(help + "\n"); return 0 }
+        let format = try resolveFormat(args, default: .text, allowed: [.text, .json])
+        let instructions = try optString(args, "instructions")
+        let temperature = try temperatureOption(args)
+        let maxTokens = try maxTokensOption(args)
+        let timeout = try optDouble(args, "timeout") ?? 120
+        let route = try resolveRoute(args)
+        let prompt = try readText(args, examples: .generate)
+
+        var messages: [ChatMessage] = []
+        if let instructions { messages.append(ChatMessage(role: .system, content: instructions)) }
+        messages.append(ChatMessage(role: .user, content: prompt))
+        let request = ChatRequest(messages: messages, temperature: temperature, maxTokens: maxTokens)
+
+        let content: String
+        var serverBody: Data?
+        if route == .local {
+            let engine = EngineFactory.makeGeneration(env: environment)
+            do { content = try await withTimeout(seconds: timeout) { try await engine.generate(request) } }
+            catch { throw CLIError(error) }
+        } else {
+            var payload: [String: Any] = ["messages": messages.map { ["role": $0.role.rawValue, "content": $0.content] }]
+            if let temperature { payload["temperature"] = temperature }
+            if let maxTokens { payload["max_tokens"] = maxTokens }
+            let body = try JSONSerialization.data(withJSONObject: payload)
+            let response = try Forward.call(method: "POST", path: "/v1/chat/completions", body: body, timeout: timeout)
+            do { content = try Wire.decodeChatResponse(response.body) } catch { throw CLIError(error) }
+            serverBody = response.body
+        }
+
+        switch format {
+        case .json:
+            if let serverBody {
+                IO.emitData(serverBody)
+            } else {
+                let value = Wire.chatCompletion(content: content, id: Wire.newChatCompletionID(), created: Int(Date().timeIntervalSince1970))
+                IO.emitText(Wire.jsonBody(value))
+            }
+        case .text, .yaml:
+            IO.emitText(content + "\n")
+        }
+        return 0
+    }
+
+    private static func temperatureOption(_ args: ParsedArgs) throws -> Double? {
+        if args.flag("temperature") { throw CLIError("--temperature requires a value", fix: "pass a number from 0 to 2, e.g. `--temperature 0.7`", field: "--temperature") }
+        guard let raw = args.option("temperature") else { return nil }
+        guard let value = Double(raw), value.isFinite, (0...2).contains(value) else {
+            throw CLIError("invalid --temperature: \(raw) (expected a number from 0 to 2)", fix: "use a number from 0 to 2, e.g. `--temperature 0.7`, or omit it", field: "--temperature", received: raw)
+        }
+        return value
+    }
+
+    private static func maxTokensOption(_ args: ParsedArgs) throws -> Int? {
+        if args.flag("max-tokens") { throw CLIError("--max-tokens requires a value", fix: "pass an integer from 1 to \(Wire.maxChatTokens), e.g. `--max-tokens 256`", field: "--max-tokens") }
+        guard let raw = args.option("max-tokens") else { return nil }
+        guard let value = Int(raw), (1...Wire.maxChatTokens).contains(value) else {
+            throw CLIError("invalid --max-tokens: \(raw) (expected an integer from 1 to \(Wire.maxChatTokens))",
+                           fix: "use an integer from 1 to \(Wire.maxChatTokens) (the context holds the prompt plus the response), e.g. `--max-tokens 256`, or omit it", field: "--max-tokens", received: raw)
+        }
+        return value
     }
 }
 
