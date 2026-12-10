@@ -340,7 +340,7 @@ make_wav "$work/empty.wav" 0
 make_wav "$work/big.wav" 800000   # 1.6 MB: over the 1 MiB text cap, under the 25 MiB audio cap
 printf 'this is not audio' >"$work/corrupt.bin"
 stt="$base/v1/audio/transcriptions"
-sttreq() { curl -s --max-time 20 -H 'Expect:' -w '\n%{http_code}' "$@"; }
+sttreq() { curl -s --max-time 20 -w '\n%{http_code}' "$@"; }
 
 # I-SRV-19: OpenAI-style multipart (file name, content type and extra fields do not matter)
 r=$(sttreq -D "$work/hdr" -F file=@"$work/t.wav" -F model=whisper-1 -F language=ko "$stt")
@@ -416,6 +416,28 @@ expect_eq "I-SRV-22 translate still capped" "$(status_of "$r")" 413
 json_get '"1024 KiB" in d["fix"] and "--max-body-kib" in d["fix"]' <<<"$(body_of "$r")" | grep -q True || fail "I-SRV-22 translate 413 fix: $(body_of "$r")"
 r=$(sttreq -H 'Content-Type: application/json' --data-binary "@$big" "$base/v1/audio/speech")
 expect_eq "I-SRV-22 speech still capped" "$(status_of "$r")" 413
+# Expect: 100-continue (curl sends it on its own for bodies over 1 MiB and waits 1 s for the answer):
+# an accepted upload gets `100 Continue` at once, an oversized one the 413 at once.
+start=$(now_ms)
+r=$(sttreq -F file=@"$work/big.wav" -F language=ko "$stt")
+elapsed=$(( $(now_ms) - start ))
+expect_eq "I-SRV-22 1.6 MB multipart status" "$(status_of "$r")" 200
+(( elapsed < 900 )) || fail "I-SRV-22 1.6 MB upload took ${elapsed}ms (curl waited for 100 Continue?)"
+start=$(now_ms)
+r=$(sttreq -H 'Expect: 100-continue' -H 'Content-Type: audio/wav' --data-binary @"$work/26m.bin" "$stt?language=ko")
+elapsed=$(( $(now_ms) - start ))
+expect_eq "I-SRV-22 Expect over the cap" "$(status_of "$r")" 413
+(( elapsed < 900 )) || fail "I-SRV-22 oversized Expect upload took ${elapsed}ms (413 must come before the body)"
+# the interim response itself, on a raw socket
+expect_eq "I-SRV-22 interim response" "$(python3 -I - "$port" <<'PY'
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5)
+s.sendall(b"POST /v1/audio/transcriptions?language=ko HTTP/1.1\r\nHost: x\r\nContent-Type: audio/wav\r\nContent-Length: 100\r\nExpect: 100-continue\r\n\r\n")
+print(s.recv(100).split(b"\r\n")[0].decode())
+s.close()
+PY
+)" "HTTP/1.1 100 Continue"
+
 # the large cap is for POST only: other methods on the audio path get the normal text cap (413, not a 405 after reading 2 MiB)
 head -c $((2 * 1024 * 1024)) /dev/zero >"$work/2m.bin"
 for m in PUT GET DELETE; do

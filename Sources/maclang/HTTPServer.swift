@@ -461,8 +461,10 @@ extension HTTPServer {
                     let forAudio = method == "POST" && targetPath == transcriptionPath
                     let maxBody = forAudio ? settings.maxAudioBytes : settings.maxBodyBytes
                     var sawLength = false
+                    var wantsContinue = false
                     for line in headLines.dropFirst() {
                         let lower = line.lowercased()
+                        if lower.hasPrefix("expect:"), lower.contains("100-continue") { wantsContinue = true }
                         if lower.hasPrefix("transfer-encoding:"), lower.contains("chunked") {
                             return .reject(Self.noLengthError)
                         }
@@ -490,6 +492,11 @@ extension HTTPServer {
                                                  fix: "split the text into requests under \(maxBody / 1024) KiB, or start the server with a larger `serve --max-body-kib`",
                                                  field: "Content-Length", received: "\(expected)"))
                     }
+                    // `Expect: 100-continue` clients (curl, for bodies over 1 MiB) wait for this before they
+                    // send the body. Only an acceptable declared length gets it; an oversized one was rejected above.
+                    if wantsContinue, buf.count - (bodyStart ?? 0) < expected {
+                        await sendInterim(conn)
+                    }
                 } else if buf.count > headerCap {
                     return .reject(LangError(.invalidRequest, "request headers too large", fix: "send fewer or shorter request headers (limit 64 KiB)"))
                 }
@@ -499,6 +506,12 @@ extension HTTPServer {
 
         do { return .request(try HTTPParser.parse(buf)) }
         catch { return .reject(LangError(.invalidRequest, "malformed HTTP request", fix: "send a well-formed HTTP/1.1 request, e.g. `curl -s -d 'q=Hello&source=auto&target=ko' http://127.0.0.1:9091/translate`")) }
+    }
+
+    private static func sendInterim(_ conn: NWConnection) async {
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            conn.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .contentProcessed { _ in c.resume() })
+        }
     }
 
     private static func sendHTTPResponse(_ conn: NWConnection, result: HTTPResult) async {
