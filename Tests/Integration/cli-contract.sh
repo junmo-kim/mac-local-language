@@ -432,6 +432,19 @@ set +e; mock "$bin" generate "q" --schema "$MACLANG_HOME/notjson.schema.json" >/
 expect_eq "I-CLI-25 not json exit" "$rc" 64
 grep -q '^field: --schema$' "$MACLANG_HOME/err" || fail "I-CLI-25 not json field: $(cat "$MACLANG_HOME/err")"
 
+# I-CLI-26: transcribe --format verbose_json|srt|vtt prints the HTTP body's bytes; the server route decodes the
+# server's verbose_json and prints the same bytes as the local route
+expect_eq "I-CLI-26 verbose" "$(mock "$bin" transcribe "$MACLANG_HOME/t.wav" --language ko --format verbose_json)" '{"task":"transcribe","language":"korean","duration":1,"text":"[mock ko-KR] 16000 frames","segments":[{"id":0,"start":0,"end":0.5,"text":"[mock ko-KR]"},{"id":1,"start":0.5,"end":1,"text":"16000 frames"}]}'
+mock "$bin" transcribe "$MACLANG_HOME/t.wav" --language ko --format srt >"$MACLANG_HOME/t.srt"
+printf '1\n00:00:00,000 --> 00:00:00,500\n[mock ko-KR]\n\n2\n00:00:00,500 --> 00:00:01,000\n16000 frames\n\n' >"$MACLANG_HOME/want.srt"
+cmp -s "$MACLANG_HOME/t.srt" "$MACLANG_HOME/want.srt" || fail "I-CLI-26 srt: $(od -c "$MACLANG_HOME/t.srt" | head -5)"
+for fmt in verbose_json srt vtt json text; do
+  mock "$bin" transcribe "$MACLANG_HOME/t.wav" --language ko --format $fmt --route local >"$MACLANG_HOME/local.out"
+  mock "$bin" transcribe "$MACLANG_HOME/t.wav" --language ko --format $fmt --route server >"$MACLANG_HOME/server.out"
+  cmp -s "$MACLANG_HOME/local.out" "$MACLANG_HOME/server.out" || fail "I-CLI-26 $fmt local and server differ: $(cat "$MACLANG_HOME/local.out") / $(cat "$MACLANG_HOME/server.out")"
+done
+expect_eq "I-CLI-26 vtt stdin" "$(mock "$bin" transcribe - --language ko --format vtt <"$MACLANG_HOME/t.wav" | head -n 1)" WEBVTT
+
 # I-CLI-7: server error codes map to exit codes
 set +e; mock "$bin" translate "x" --from en --to xx --route server >/dev/null 2>"$MACLANG_HOME/err"; rc=$?; set -e
 expect_eq "I-CLI-7 exit" "$rc" "69"

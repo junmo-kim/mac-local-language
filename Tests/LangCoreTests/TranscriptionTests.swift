@@ -152,7 +152,7 @@ struct TranscriptionTests {
         #expect(try TranscriptionFormat.decode("") == .json)
         #expect(try TranscriptionFormat.decode("json") == .json)
         #expect(try TranscriptionFormat.decode("text") == .text)
-        for bad in ["verbose_json", "srt", "vtt", "xml"] {
+        for bad in ["xml", "Verbose_JSON", "srt "] {   // v0.3 accepts verbose_json, srt and vtt (U-STT-8)
             let e = failure { _ = try TranscriptionFormat.decode(bad) }
             #expect(e?.code == .invalidRequest)
             #expect(e?.field == "response_format")
@@ -194,8 +194,8 @@ struct TranscriptionTests {
         let e = failure { _ = try Wire.decodeTranscription(body: noFile, contentType: ctype, query: nil) }
         #expect(e?.field == "file")
         let bad = multipart("XyZ", [("Content-Disposition: form-data; name=\"file\"", Data("A".utf8)),
-                                    ("Content-Disposition: form-data; name=\"response_format\"", Data("srt".utf8))])
-        #expect(failure { _ = try Wire.decodeTranscription(body: bad, contentType: ctype, query: nil) }?.received == "srt")
+                                    ("Content-Disposition: form-data; name=\"response_format\"", Data("xml".utf8))])
+        #expect(failure { _ = try Wire.decodeTranscription(body: bad, contentType: ctype, query: nil) }?.received == "xml")
     }
 
     @Test("U-STT-3 raw audio takes its options from the query; other content types are refused")
@@ -213,7 +213,7 @@ struct TranscriptionTests {
             #expect(e?.field == "Content-Type")
             #expect(e?.fix == "send multipart/form-data with a \"file\" part (curl -F file=@speech.wav -F model=whisper-1 …) or the raw audio bytes with Content-Type: audio/wav")
         }
-        #expect(failure { _ = try Wire.decodeTranscription(body: audio, contentType: "audio/wav", query: "response_format=vtt") }?.field == "response_format")
+        #expect(failure { _ = try Wire.decodeTranscription(body: audio, contentType: "audio/wav", query: "response_format=xml") }?.field == "response_format")
     }
 
     // MARK: U-STT-5 timeout wording

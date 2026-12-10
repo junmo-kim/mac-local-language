@@ -7,10 +7,11 @@ public protocol TranscriptionEngine: Sendable {
     func installedLocales() async -> [String]
     /// Locales the framework supports once a model is installed.
     func supportedLocales() async -> [String]
-    /// Transcribe the already opened, non-empty audio `file` in `locale` (one of `installedLocales`).
-    /// The service opens the file (decoding problems are `invalid_request` on `file`, an empty
-    /// recording is `no_audio`) so it can unlink an upload while the open handle keeps it readable.
-    func transcribe(file: AVAudioFile, locale: String) async throws(EngineError) -> String
+    /// Transcribe the already opened, non-empty audio `file` in `locale` (one of `installedLocales`),
+    /// keeping each result's audio range and the time range of its runs. The service opens the file
+    /// (decoding problems are `invalid_request` on `file`, an empty recording is `no_audio`) so it can
+    /// unlink an upload while the open handle keeps it readable.
+    func transcribe(file: AVAudioFile, locale: String) async throws(EngineError) -> [TranscriptResult]
 }
 
 extension EngineFactory {
@@ -89,14 +90,19 @@ public struct TranscriptionService: Sendable {
     }
 
     /// Transcribe a file in place (the caller's file is only read).
-    public func transcribe(fileURL: URL, language: String?) async throws(EngineError) -> String {
+    public func transcribe(fileURL: URL, language: String?) async throws(EngineError) -> Transcript {
         let locale = try await resolve(language)
         let file = try TranscriptionAudio.open(fileURL)
-        return try await engine.transcribe(file: file, locale: locale)
+        return try await Self.run(engine, file: file, locale: locale)
+    }
+
+    private static func run(_ engine: any TranscriptionEngine, file: AVAudioFile, locale: String) async throws(EngineError) -> Transcript {
+        let duration = Double(file.length) / file.processingFormat.sampleRate
+        return Transcript(locale: locale, duration: duration, results: try await engine.transcribe(file: file, locale: locale))
     }
 
     /// Transcribe uploaded bytes through a private temp file that is unlinked as soon as it is open.
-    public func transcribe(audio: Data, language: String?) async throws(EngineError) -> String {
+    public func transcribe(audio: Data, language: String?) async throws(EngineError) -> Transcript {
         let locale = try await resolve(language)
         let dir = tempRoot.appendingPathComponent("\(Self.uploadPrefix)\(UUID().uuidString)", isDirectory: true)
         do {
@@ -113,7 +119,7 @@ public struct TranscriptionService: Sendable {
         onWritten?(url)
         let file = try TranscriptionAudio.open(url)
         try? FileManager.default.removeItem(at: dir)
-        return try await engine.transcribe(file: file, locale: locale)
+        return try await Self.run(engine, file: file, locale: locale)
     }
 
     /// Remove `maclang-*` directories in `root` last modified more than `age` seconds ago: leftovers of

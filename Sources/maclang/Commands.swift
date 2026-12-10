@@ -461,14 +461,15 @@ enum VoicesCommand {
 
 enum TranscribeCommand {
     static let help = """
-    maclang transcribe FILE [--language L] [--format text|json] [--timeout SEC] [--route auto|local|server]
+    maclang transcribe FILE [--language L] [--format text|json|verbose_json|srt|vtt] [--timeout SEC] [--route auto|local|server]
     maclang transcribe --list-languages [--format yaml|json]
 
     Transcribe an audio file (WAV, AIFF, CAF, M4A/AAC, MP3, FLAC; `-` reads the bytes from stdin) with
     the on-device speech recognizer and print the text. --language takes a code such as ko or en-US
     (optional when only one language is installed). Only installed languages work: maclang does not
     download speech models, and an uninstalled language fails with not_installed (exit 69).
-    --format json prints exactly what the HTTP endpoint returns ({"text":"…"}). --timeout defaults to 600:
+    --format json prints exactly what the HTTP endpoint returns ({"text":"…"}); verbose_json adds the
+    language, the duration and sentence segments with start and end seconds, srt and vtt print subtitles. --timeout defaults to 600:
     recognition of a long recording takes minutes.
     Outside a GUI login session the request is forwarded to the login-session server (--route).
     --list-languages prints the installed and supported recognition languages (always local).
@@ -488,7 +489,7 @@ enum TranscribeCommand {
         }
 
         let timeout = try optDouble(args, "timeout") ?? TranscriptionTimeout.defaultSeconds
-        let format = try resolveFormat(args, default: .text, allowed: [.text, .json])
+        let format = try formatOption(args)
         let languageRaw = try optString(args, "language")
         guard args.positionals.count <= 1 else {
             throw CLIError("expected a single FILE argument, got \(args.positionals.count)",
@@ -518,15 +519,20 @@ enum TranscribeCommand {
 
         let audio = stdinBytes
         let text: String
+        // Timed formats render from the verbose output: built locally, or decoded from the server's verbose_json.
+        var timed: TranscriptionOutput?
         if route == .local {
             let service = TranscriptionService(engine: EngineFactory.makeTranscription(env: environment))
             let url = URL(fileURLWithPath: file)
+            let transcript: Transcript
             do {
-                text = try await withTimeout(seconds: timeout) {
+                transcript = try await withTimeout(seconds: timeout) {
                     if let audio { return try await service.transcribe(audio: audio, language: languageRaw) }
                     return try await service.transcribe(fileURL: url, language: languageRaw)
                 }
             } catch { throw CLIError(TranscriptionTimeout.rewrite(error, seconds: timeout, local: true)) }
+            text = transcript.text
+            if format.isTimed { timed = TranscriptionOutput(transcript) }
         } else {
             let body: Data
             if let audio { body = audio } else {
@@ -536,21 +542,44 @@ enum TranscribeCommand {
                 }
                 body = bytes
             }
-            var query = "response_format=json"
+            var query = format.isTimed ? "response_format=verbose_json" : "response_format=json"
             if let languageRaw {
                 let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
                 query += "&language=" + (languageRaw.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")
             }
             let response = try Forward.call(method: "POST", path: "/v1/audio/transcriptions?\(query)", body: body,
                                             contentType: "application/octet-stream", timeout: timeout)
-            do { text = try Wire.decodeTranscriptionResponse(response.body) } catch { throw CLIError(error) }
+            do {
+                if format.isTimed {
+                    let out = try Wire.decodeVerboseTranscription(response.body)
+                    timed = out
+                    text = out.text
+                } else {
+                    text = try Wire.decodeTranscriptionResponse(response.body)
+                }
+            } catch { throw CLIError(error) }
         }
 
         switch format {
         case .json: IO.emitText(Wire.jsonBody(Wire.transcription(text: text)))
-        default: IO.emitText(text + "\n")
+        case .text: IO.emitText(text + "\n")
+        case .verboseJSON, .srt, .vtt: IO.emitText(timed.flatMap { format.render($0) } ?? "")
         }
         return 0
+    }
+
+    static let formatNames = "text|json|verbose_json|srt|vtt"
+
+    /// `--format`: text (default), json, or a timed format (verbose_json, srt, vtt).
+    private static func formatOption(_ args: ParsedArgs) throws -> TranscriptionFormat {
+        guard let raw = args.option("format") else {
+            if args.flag("format") { throw CLIError("--format requires a value", fix: "pass one of \(formatNames), e.g. `--format srt`", field: "--format") }
+            return .text
+        }
+        guard let format = TranscriptionFormat(rawValue: raw) else {
+            throw CLIError("invalid --format: \(raw) (expected \(formatNames))", fix: "use `--format \(formatNames)`", field: "--format", received: raw)
+        }
+        return format
     }
 }
 

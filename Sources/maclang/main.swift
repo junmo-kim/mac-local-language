@@ -14,7 +14,7 @@ func printUsage() {
       languages [--from LANG] [--strategy S] [--format yaml|json] [--timeout SEC] [--route auto|local|server]
       speak [TEXT] --out FILE|- [--voice V] [--language L] [--speed X] [--format wav|pcm] [--timeout SEC] [--route auto|local|server]
       voices [--language L] [--format yaml|json]
-      transcribe FILE|- [--language L] [--format text|json] [--timeout SEC] [--route auto|local|server]
+      transcribe FILE|- [--language L] [--format text|json|verbose_json|srt|vtt] [--timeout SEC] [--route auto|local|server]
       transcribe --list-languages [--format yaml|json]
       generate [PROMPT] [--instructions TEXT] [--temperature T] [--max-tokens N] [--schema FILE] [--stream] [--format text|json] [--timeout SEC] [--route auto|local|server]
       doctor [--format yaml|json]

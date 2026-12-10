@@ -446,12 +446,15 @@ extension HTTPServer {
             case (transcriptionPath, "POST"):
                 let query = req.path.firstIndex(of: "?").map { String(req.path[req.path.index(after: $0)...]) }
                 let request = try Wire.decodeTranscription(body: req.body, contentType: contentType, query: query)
-                let text = try await context.transcriptionCall { service in
+                let transcript = try await context.transcriptionCall { service in
                     try await service.transcribe(audio: request.audio, language: request.language)
                 }
                 switch request.format {
-                case .json: return HTTPResult(status: 200, body: Wire.jsonBody(Wire.transcription(text: text)))
-                case .text: return HTTPResult(status: 200, contentType: request.format.contentType, data: Data(text.utf8))
+                case .json: return HTTPResult(status: 200, body: Wire.jsonBody(Wire.transcription(text: transcript.text)))
+                case .text: return HTTPResult(status: 200, contentType: request.format.contentType, data: Data(transcript.text.utf8))
+                case .verboseJSON, .srt, .vtt:
+                    let body = request.format.render(TranscriptionOutput(transcript)) ?? ""
+                    return HTTPResult(status: 200, contentType: request.format.contentType, data: Data(body.utf8))
                 }
             case ("/v1/chat/completions", "POST"):
                 let request = try Wire.decodeChat(body: req.body, contentType: contentType)

@@ -26,20 +26,40 @@ private func failure<T>(_ body: () async throws -> T) async -> LangError? {
 
 @Suite("E-STT transcription engine and service")
 struct TranscriptionEngineTests {
+    @Test("E-STT-5 the service returns the timed transcript: locale, duration and the mock's two halves")
+    func timed() async throws {
+        let root = try scratch()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = TranscriptionService(engine: MockTranscriptionEngine(), tempRoot: root, systemLanguage: "en-US")
+        let t = try await service.transcribe(audio: wavBytes(frames: 24000), language: "ko")
+        #expect(t.locale == "ko-KR")
+        #expect(t.duration == 1)
+        #expect(t.text == "[mock ko-KR] 24000 frames")
+        #expect(t.segments == [
+            TranscriptSegment(id: 0, start: 0, end: 0.5, text: "[mock ko-KR]"),
+            TranscriptSegment(id: 1, start: 0.5, end: 1, text: "24000 frames"),
+        ])
+        let file = root.appendingPathComponent("short.wav")
+        try wavBytes(frames: 6000).write(to: file)
+        let short = try await service.transcribe(fileURL: file, language: "en")
+        #expect(short.duration == 0.25)
+        #expect(short.segments.map(\.end) == [0.125, 0.25])
+    }
+
     @Test("E-STT-1 the mock transcribes a real wav through the decoding path")
     func mockTranscribes() async throws {
         let root = try scratch()
         defer { try? FileManager.default.removeItem(at: root) }
         let service = TranscriptionService(engine: MockTranscriptionEngine(), tempRoot: root, systemLanguage: "en-US")
-        let text = try await service.transcribe(audio: wavBytes(frames: 24000), language: "ko")
+        let text = try await service.transcribe(audio: wavBytes(frames: 24000), language: "ko").text
         #expect(text == "[mock ko-KR] 24000 frames")
-        #expect(try await service.transcribe(audio: wavBytes(frames: 100), language: "en") == "[mock en-US] 100 frames")
+        #expect(try await service.transcribe(audio: wavBytes(frames: 100), language: "en").text == "[mock en-US] 100 frames")
         // a file path is read in place, and an omitted language is chosen from the system language
         let file = root.appendingPathComponent("in.wav")
         try wavBytes(frames: 480).write(to: file)
-        #expect(try await service.transcribe(fileURL: file, language: nil) == "[mock en-US] 480 frames")
+        #expect(try await service.transcribe(fileURL: file, language: nil).text == "[mock en-US] 480 frames")
         let korean = TranscriptionService(engine: MockTranscriptionEngine(), tempRoot: root, systemLanguage: "ko-KR")
-        #expect(try await korean.transcribe(fileURL: file, language: nil) == "[mock ko-KR] 480 frames")
+        #expect(try await korean.transcribe(fileURL: file, language: nil).text == "[mock ko-KR] 480 frames")
         #expect(FileManager.default.fileExists(atPath: file.path), "a caller's file is never deleted")
         #expect(await service.installedLocales() == ["en-US", "ko-KR"])
         #expect(await service.supportedLocales() == ["en-US", "ja-JP", "ko-KR"])
@@ -187,8 +207,8 @@ private struct ProbingEngine: TranscriptionEngine {
     init(probe: @escaping @Sendable (AVAudioFile) -> Void) { self.probe = probe }
     func installedLocales() async -> [String] { ["ko-KR"] }
     func supportedLocales() async -> [String] { ["ko-KR"] }
-    func transcribe(file: AVAudioFile, locale: String) async throws(EngineError) -> String {
+    func transcribe(file: AVAudioFile, locale: String) async throws(EngineError) -> [TranscriptResult] {
         probe(file)
-        return "ok"
+        return [TranscriptResult(start: 0, end: 0, runs: [TimedRun(text: "ok", start: nil, end: nil)])]
     }
 }

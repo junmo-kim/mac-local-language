@@ -6,21 +6,40 @@ import Foundation
 public enum TranscriptionFormat: String, Sendable, Equatable {
     case json
     case text
+    /// OpenAI `verbose_json`: language, duration, text and timed segments.
+    case verboseJSON = "verbose_json"
+    /// SubRip subtitles.
+    case srt
+    /// WebVTT subtitles.
+    case vtt
 
     public var contentType: String {
         switch self {
-        case .json: return "application/json; charset=utf-8"
-        case .text: return "text/plain; charset=utf-8"
+        case .json, .verboseJSON: return "application/json; charset=utf-8"
+        case .text, .srt: return "text/plain; charset=utf-8"
+        case .vtt: return "text/vtt; charset=utf-8"
         }
     }
 
-    /// `response_format` value: nil or empty means json. `verbose_json`, `srt` and `vtt` are OpenAI formats
-    /// maclang does not produce.
+    /// Whether the format needs segment times (the CLI's server route then asks for verbose_json).
+    public var isTimed: Bool { self == .verboseJSON || self == .srt || self == .vtt }
+
+    /// The body for a timed format; nil for json and text.
+    public func render(_ out: TranscriptionOutput) -> String? {
+        switch self {
+        case .json, .text: return nil
+        case .verboseJSON: return Wire.jsonBody(Wire.verboseTranscription(out))
+        case .srt: return Subtitles.srt(out.segments)
+        case .vtt: return Subtitles.vtt(out.segments)
+        }
+    }
+
+    /// `response_format` value: nil or empty means json.
     public static func decode(_ raw: String?, field: String = "response_format") throws(LangError) -> TranscriptionFormat {
         guard let raw, !raw.isEmpty else { return .json }
         guard let format = TranscriptionFormat(rawValue: raw) else {
             throw LangError(.invalidRequest, "unsupported response_format: \(raw)",
-                            fix: "use \"response_format\":\"json\" (default, {\"text\":\"…\"}) or \"text\" (plain text); verbose_json, srt and vtt are not supported",
+                            fix: "use \"response_format\": json (default), text, verbose_json, srt or vtt",
                             field: field, received: raw)
         }
         return format

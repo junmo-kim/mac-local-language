@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import Speech
+import CoreMedia
 import LangCore
 
 /// SpeechAnalyzer / SpeechTranscriber (macOS 26) on-device file transcription. Only installed locales
@@ -18,7 +19,7 @@ public struct AppleTranscriptionEngine: TranscriptionEngine {
         await SpeechTranscriber.supportedLocales.map { $0.identifier(.bcp47) }.sorted()
     }
 
-    public func transcribe(file: AVAudioFile, locale: String) async throws(EngineError) -> String {
+    public func transcribe(file: AVAudioFile, locale: String) async throws(EngineError) -> [TranscriptResult] {
         do {
             return try await Self.run(file, locale: Locale(identifier: locale))
         } catch let e as EngineError {
@@ -31,13 +32,22 @@ public struct AppleTranscriptionEngine: TranscriptionEngine {
         }
     }
 
-    private static func run(_ file: AVAudioFile, locale: Locale) async throws -> String {
-        let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [], attributeOptions: [])
+    private static func run(_ file: AVAudioFile, locale: Locale) async throws -> [TranscriptResult] {
+        // `.audioTimeRange` puts a time range on every run of a result's text (word level).
+        let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [], attributeOptions: [.audioTimeRange])
         let analyzer = SpeechAnalyzer(modules: [transcriber])
-        let collector = Task { () throws -> String in
-            var text = ""
-            for try await result in transcriber.results { text += String(result.text.characters) }
-            return text
+        let collector = Task { () throws -> [TranscriptResult] in
+            var results: [TranscriptResult] = []
+            for try await result in transcriber.results {
+                let runs = result.text.runs.map { run in
+                    let range = run.audioTimeRange
+                    return TimedRun(text: String(result.text[run.range].characters),
+                                    start: range.map { $0.start.seconds }, end: range.map { ($0.start + $0.duration).seconds })
+                }
+                results.append(TranscriptResult(start: result.range.start.seconds,
+                                                end: (result.range.start + result.range.duration).seconds, runs: runs))
+            }
+            return results
         }
         return try await withTaskCancellationHandler {
             do {
@@ -46,7 +56,7 @@ public struct AppleTranscriptionEngine: TranscriptionEngine {
                 } else {
                     await analyzer.cancelAndFinishNow()
                 }
-                return try await collector.value.trimmingCharacters(in: .whitespacesAndNewlines)
+                return try await collector.value
             } catch {
                 collector.cancel()
                 await analyzer.cancelAndFinishNow()

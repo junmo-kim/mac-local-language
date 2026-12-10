@@ -437,6 +437,21 @@ expect_eq "I-SRV-20 octet-stream json" "$(body_of "$r")" '{"text":"[mock ko-KR] 
 r=$(sttreq -H 'Content-Type: audio/wav' --data-binary @"$work/t.wav" "$stt?language=%6Bo")
 expect_eq "I-SRV-20 percent-encoded query" "$(body_of "$r")" '{"text":"[mock ko-KR] 16000 frames"}'
 
+# I-SRV-33: timed formats. The mock splits the 1 s recording into two halves: verbose_json has both segments,
+# srt and vtt render them with millisecond times; json and text stay as they were (I-SRV-19/20)
+r=$(sttreq -D "$work/hdr" -F file=@"$work/t.wav" -F model=whisper-1 -F language=ko -F response_format=verbose_json "$stt")
+expect_eq "I-SRV-33 verbose status" "$(status_of "$r")" 200
+expect_eq "I-SRV-33 verbose content-type" "$(header_of "$work/hdr" Content-Type)" "application/json; charset=utf-8"
+expect_eq "I-SRV-33 verbose body" "$(body_of "$r")" '{"task":"transcribe","language":"korean","duration":1,"text":"[mock ko-KR] 16000 frames","segments":[{"id":0,"start":0,"end":0.5,"text":"[mock ko-KR]"},{"id":1,"start":0.5,"end":1,"text":"16000 frames"}]}'
+curl -s --max-time 20 -D "$work/hdr" -o "$work/t.srt" -F file=@"$work/t.wav" -F language=ko -F response_format=srt "$stt"
+expect_eq "I-SRV-33 srt content-type" "$(header_of "$work/hdr" Content-Type)" "text/plain; charset=utf-8"
+printf '1\n00:00:00,000 --> 00:00:00,500\n[mock ko-KR]\n\n2\n00:00:00,500 --> 00:00:01,000\n16000 frames\n\n' >"$work/want.srt"
+cmp -s "$work/t.srt" "$work/want.srt" || fail "I-SRV-33 srt body: $(od -c "$work/t.srt" | head -5)"
+curl -s --max-time 20 -D "$work/hdr" -o "$work/t.vtt" -H 'Content-Type: audio/wav' --data-binary @"$work/t.wav" "$stt?language=en&response_format=vtt"
+expect_eq "I-SRV-33 vtt content-type" "$(header_of "$work/hdr" Content-Type)" "text/vtt; charset=utf-8"
+printf 'WEBVTT\n\n00:00:00.000 --> 00:00:00.500\n[mock en-US]\n\n00:00:00.500 --> 00:00:01.000\n16000 frames\n\n' >"$work/want.vtt"
+cmp -s "$work/t.vtt" "$work/want.vtt" || fail "I-SRV-33 vtt body: $(od -c "$work/t.vtt" | head -5)"
+
 # I-SRV-21: errors are JSON with the standard shape
 r=$(sttreq -H 'Content-Type: application/json' -d '{"file":"x"}' "$stt")
 expect_eq "I-SRV-21 json status" "$(status_of "$r")" 400
@@ -447,12 +462,9 @@ expect_eq "I-SRV-21 not_installed status" "$(status_of "$r")" 400
 expect_eq "I-SRV-21 not_installed body" "$(json_get '[d["code"], d["field"], d["received"], "en-US, ko-KR" in d["fix"], "--list-languages" in d["fix"]]' <<<"$(body_of "$r")")" "['not_installed', 'language', 'ja', True, True]"
 r=$(sttreq -F file=@"$work/t.wav" -F language=xx "$stt")
 expect_eq "I-SRV-21 unsupported" "$(json_get '[d["code"], d["received"]]' <<<"$(body_of "$r")")" "['unsupported_language', 'xx']"
-r=$(sttreq -F file=@"$work/t.wav" -F language=ko -F response_format=verbose_json "$stt")
-expect_eq "I-SRV-21 verbose_json" "$(json_get '[d["code"], d["field"], d["received"]]' <<<"$(body_of "$r")")" "['invalid_request', 'response_format', 'verbose_json']"
-for fmt in srt vtt; do
-  r=$(sttreq -F file=@"$work/t.wav" -F language=ko -F response_format=$fmt "$stt")
-  expect_eq "I-SRV-21 $fmt" "$(status_of "$r")" 400
-done
+# (v0.3 serves verbose_json, srt and vtt, see I-SRV-33; other formats are still a 400)
+r=$(sttreq -F file=@"$work/t.wav" -F language=ko -F response_format=xml "$stt")
+expect_eq "I-SRV-21 unknown format" "$(json_get '[d["code"], d["field"], d["received"], d["fix"]]' <<<"$(body_of "$r")")" "['invalid_request', 'response_format', 'xml', 'use \"response_format\": json (default), text, verbose_json, srt or vtt']"
 r=$(sttreq -F file=@"$work/t.wav" -F language=korean "$stt")
 expect_eq "I-SRV-21 malformed language" "$(status_of "$r")" 400
 expect_eq "I-SRV-21 malformed language body" "$(json_get '[d["code"], d["field"], d["received"], "transcribe --list-languages" in d["fix"]]' <<<"$(body_of "$r")")" "['invalid_request', 'language', 'korean', True]"
