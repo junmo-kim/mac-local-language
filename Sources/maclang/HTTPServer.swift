@@ -298,7 +298,7 @@ extension HTTPServer {
                                              fix: "use \(allowed) \(path)", field: "method", received: req.method))
             default:
                 return errorResult(LangError(.notFound, "unknown path \(path)",
-                                             fix: "use GET /health, POST /translate, POST /detect or GET /languages", field: "path", received: path))
+                                             fix: ErrorCode.notFound.defaultFix, field: "path", received: path))
             }
         } catch let e as LangError {
             return errorResult(e)

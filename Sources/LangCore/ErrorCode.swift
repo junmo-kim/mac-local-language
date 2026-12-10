@@ -10,6 +10,8 @@ public enum ErrorCode: String, Sendable, CaseIterable {
     case notFound = "not_found"
     case methodNotAllowed = "method_not_allowed"
     case timeout = "timeout"
+    case unsupportedVoice = "unsupported_voice"
+    case noAudio = "no_audio"
     /// CLI only (no HTTP status).
     case sessionUnavailable = "session_unavailable"
     /// CLI only (no HTTP status).
@@ -18,8 +20,9 @@ public enum ErrorCode: String, Sendable, CaseIterable {
 
     public var httpStatus: Int? {
         switch self {
-        case .invalidRequest, .unsupportedLanguage, .notInstalled, .unableToDetect: return 400
+        case .invalidRequest, .unsupportedLanguage, .notInstalled, .unableToDetect, .unsupportedVoice: return 400
         case .payloadTooLarge: return 413
+        case .noAudio: return 422
         case .notFound: return 404
         case .methodNotAllowed: return 405
         case .timeout: return 504
@@ -31,8 +34,8 @@ public enum ErrorCode: String, Sendable, CaseIterable {
     public var exitCode: ExitCode {
         switch self {
         case .invalidRequest, .payloadTooLarge, .notFound, .methodNotAllowed: return .usage
-        case .unsupportedLanguage, .notInstalled: return .unavailable
-        case .unableToDetect: return .dataError
+        case .unsupportedLanguage, .notInstalled, .unsupportedVoice: return .unavailable
+        case .unableToDetect, .noAudio: return .dataError
         case .timeout, .sessionUnavailable: return .tempFail
         case .invalidConfig: return .config
         case .internalError: return .runtimeError
@@ -62,9 +65,13 @@ extension ErrorCode {
         case .payloadTooLarge:
             return "split the text into smaller requests, or start the server with a larger `serve --max-body-kib`"
         case .notFound:
-            return "use GET /health, POST /translate, POST /detect or GET /languages"
+            return "use GET /health, POST /translate, POST /detect, GET /languages, POST /v1/audio/speech or GET /voices"
         case .methodNotAllowed:
-            return "use the method listed for this path: GET /health, POST /translate, POST /detect, GET /languages"
+            return "use the method listed for this path: GET /health, POST /translate, POST /detect, GET /languages, POST /v1/audio/speech, GET /voices"
+        case .unsupportedVoice:
+            return "list voices with `maclang voices --language <code>` (HTTP: GET /voices?language=<code>) and pass an id or name, or omit voice for the best voice of the text's language"
+        case .noAudio:
+            return "the voice produced no audio for this text; send text with speakable words (not only punctuation or symbols) or pick another voice (`maclang voices`); if every request fails, run `maclang doctor` and check the server log"
         case .timeout:
             return "retry; for long texts raise `--timeout` (CLI) or `serve --engine-timeout`; check `maclang service status`"
         case .sessionUnavailable:

@@ -134,7 +134,7 @@ expect_eq "I-SRV-7 bad json" "$(status_of "$r")" 400
 r=$(req "$base/nope")
 expect_eq "I-SRV-7 404 status" "$(status_of "$r")" 404
 expect_eq "I-SRV-7 404 code" "$(json_get 'd["code"]' <<<"$(body_of "$r")")" not_found
-expect_eq "I-SRV-7 404 fix" "$(json_get '[d["fix"], d["field"], d["received"]]' <<<"$(body_of "$r")")" "['use GET /health, POST /translate, POST /detect or GET /languages', 'path', '/nope']"
+expect_eq "I-SRV-7 404 fix" "$(json_get '[d["fix"], d["field"], d["received"]]' <<<"$(body_of "$r")")" "['use GET /health, POST /translate, POST /detect, GET /languages, POST /v1/audio/speech or GET /voices', 'path', '/nope']"
 r=$(req "$base/translate")
 expect_eq "I-SRV-7 405 status" "$(status_of "$r")" 405
 expect_eq "I-SRV-7 405 code" "$(json_get 'd["code"]' <<<"$(body_of "$r")")" method_not_allowed

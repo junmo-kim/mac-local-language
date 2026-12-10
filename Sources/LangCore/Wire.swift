@@ -124,6 +124,72 @@ public enum Wire {
         return s
     }
 
+    /// OpenAI `/v1/audio/speech` request (JSON or form body). `model` and `instructions` are ignored.
+    public static func decodeSpeech(body: Data, contentType: String?) throws(LangError) -> SpeechRequest {
+        let fields = try fields(body: body, contentType: contentType)
+
+        guard let rawInput = fields["input"] else {
+            throw LangError(.invalidRequest, "missing required field: input", fix: "add \"input\": {\"input\":\"Hello\",\"voice\":\"alloy\"}", field: "input")
+        }
+        guard let input = rawInput as? String else {
+            throw LangError(.invalidRequest, "input must be a string", fix: "send input as one string: {\"input\":\"Hello\"}", field: "input")
+        }
+        try SpeechInput.validate(input, field: "input")
+
+        var voice: String?
+        if let v = fields["voice"] {
+            guard let s = v as? String else {
+                throw LangError(.invalidRequest, "voice must be a string", fix: "send a voice id or name, or omit voice: {\"input\":\"Hello\",\"voice\":\"Yuna\"}", field: "voice", received: "\(v)")
+            }
+            voice = s
+        }
+
+        var format = SpeechFormat.wav
+        if let f = fields["response_format"] {
+            guard let s = f as? String, let parsed = SpeechFormat(rawValue: s.lowercased()) else {
+                throw LangError(.invalidRequest, "unsupported response_format: \(f)",
+                                fix: "use \"response_format\":\"wav\" (16-bit mono 24 kHz) or \"pcm\" (raw s16le 24 kHz); mp3/opus/aac/flac are not supported",
+                                field: "response_format", received: "\(f)")
+            }
+            format = parsed
+        }
+
+        var speed = 1.0
+        if let v = fields["speed"] {
+            speed = try parseSpeed(v)
+        }
+
+        var language: String?
+        if let l = fields["language"] {
+            guard let s = l as? String else {
+                throw LangError(.invalidRequest, "language must be a string", fix: "send a language code such as ko or en-US, or omit language", field: "language", received: "\(l)")
+            }
+            language = try VoiceLanguage.normalize(s, field: "language")
+        }
+
+        if let sf = fields["stream_format"] {
+            guard let s = sf as? String, s == "audio" else {
+                throw LangError(.invalidRequest, "unsupported stream_format: \(sf)", fix: "omit stream_format; maclang returns the whole file", field: "stream_format", received: "\(sf)")
+            }
+        }
+
+        return SpeechRequest(input: input, voice: voice, language: language, speed: speed, format: format)
+    }
+
+    public static let maxSpeechCharacters = 4096
+
+    private static func parseSpeed(_ v: Any) throws(LangError) -> Double {
+        let bad = LangError(.invalidRequest, "speed must be a number from 0.25 to 4.0", fix: "send \"speed\":1.0 (0.25 to 4.0), or omit it", field: "speed", received: "\(v)")
+        var value: Double?
+        if let s = v as? String {
+            value = Double(s)
+        } else if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+            value = n.doubleValue
+        }
+        guard let value, value.isFinite, (0.25...4.0).contains(value) else { throw bad }
+        return value
+    }
+
     private static func requiredString(_ fields: [String: Any], _ key: String) throws(LangError) -> String {
         guard let v = fields[key] else { throw LangError(.invalidRequest, "missing required field: \(key)", fix: "add \"\(key)\": {\"q\":\"Hello\",\"source\":\"auto\",\"target\":\"ko\"} (source may be auto)", field: key) }
         guard let s = v as? String, !s.isEmpty else {
@@ -207,6 +273,19 @@ public enum Wire {
         .array(entries.map {
             .dict([("code", .string($0.code)), ("name", .string($0.name)),
                    ("targets", .array($0.targets.map { .string($0) }))])
+        })
+    }
+
+    /// `GET /voices` body: sorted by language ascending, quality descending, id ascending.
+    public static func voices(_ voices: [VoiceInfo]) -> YAMLValue {
+        let sorted = voices.sorted { a, b in
+            if a.language != b.language { return a.language < b.language }
+            if a.quality != b.quality { return a.quality > b.quality }
+            return a.id < b.id
+        }
+        return .array(sorted.map {
+            .dict([("id", .string($0.id)), ("name", .string($0.name)),
+                   ("language", .string($0.language)), ("quality", .string($0.quality.name))])
         })
     }
 

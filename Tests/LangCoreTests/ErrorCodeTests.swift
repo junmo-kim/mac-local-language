@@ -14,6 +14,8 @@ struct ErrorCodeTests {
             (.notFound, "not_found", 404, 64),
             (.methodNotAllowed, "method_not_allowed", 405, 64),
             (.timeout, "timeout", 504, 75),
+            (.unsupportedVoice, "unsupported_voice", 400, 69),
+            (.noAudio, "no_audio", 422, 65),
             (.sessionUnavailable, "session_unavailable", nil, 75),
             (.invalidConfig, "invalid_config", nil, 78),
             (.internalError, "internal", 500, 1),
